@@ -452,6 +452,7 @@ if (( TEST )); then
         Sources/Vorssaint/Core/Localizations/Strings+*.swift
         Sources/Vorssaint/Core/FeatureStrings.swift
         Sources/Vorssaint/Core/DictationStrings.swift
+        Sources/Vorssaint/Core/DictationLocalStrings.swift
         Sources/Vorssaint/Core/DisplayModesStrings.swift
         Sources/Vorssaint/Core/MenuBarCollapseStrings.swift
         Sources/Vorssaint/Core/MonitorDetailStrings.swift
