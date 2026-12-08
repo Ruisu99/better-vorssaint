@@ -955,7 +955,6 @@ final class ClipboardHistoryService: ObservableObject {
             }
         }
         guard cells == nil else { return nil }
-            }
         guard let text = ClipboardHistoryPasteboardText.preferredText(
             webURLString: webURLString(from: pasteboard),
             plainText: plainText
