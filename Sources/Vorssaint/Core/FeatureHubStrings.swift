@@ -9,6 +9,7 @@ import Foundation
 struct FeatureHubStrings {
     // Page chrome
     let pageTitle: String
+    let searchPlaceholder: String
     let intro: String
     let tabFeatures: String
     let tabPermissions: String
@@ -43,7 +44,6 @@ struct FeatureHubStrings {
     let permFilesAndFolders: String
     let permNotifications: String
     let permAutomationFinder: String
-    let permAutomationTerminal: String
     let permAudioCapture: String
     let explainAccessibility: String
     let explainScreenRecording: String
@@ -51,7 +51,6 @@ struct FeatureHubStrings {
     let explainFilesAndFolders: String
     let explainNotifications: String
     let explainAutomationFinder: String
-    let explainAutomationTerminal: String
     let explainAudioCapture: String
     // One-line feature descriptions
     let descSwitcher: String
@@ -160,6 +159,7 @@ extension FeatureStrings {
 extension FeatureHubStrings {
     static let ko = FeatureHubStrings(
         pageTitle: "기능",
+        searchPlaceholder: "기능 검색",
         intro: "사용하는 기능만 설치하세요. 제거한 기능은 앱 전체에서 사라지고 더 이상 불러오지 않습니다.",
         tabFeatures: "기능",
         tabPermissions: "권한",
@@ -192,7 +192,6 @@ extension FeatureHubStrings {
         permFilesAndFolders: "파일 및 폴더",
         permNotifications: "알림",
         permAutomationFinder: "Finder 자동화",
-        permAutomationTerminal: "Terminal 자동화",
         permAudioCapture: "앱 오디오",
         explainAccessibility: "기능이 클릭과 키 입력에 반응하고 윈도우를 이동할 수 있게 합니다.",
         explainScreenRecording: "기능이 윈도우 썸네일을 표시하고 화면의 텍스트를 읽을 수 있게 합니다.",
@@ -200,7 +199,6 @@ extension FeatureHubStrings {
         explainFilesAndFolders: "WhatsApp 다운로드 정리 및 실험적 구성 기능이 다운로드 폴더를 확인할 수 있게 합니다.",
         explainNotifications: "켜 둔 경고를 앱에서 알릴 수 있게 합니다.",
         explainAutomationFinder: "앱이 Finder에 파일 이동을 요청할 수 있게 합니다.",
-        explainAutomationTerminal: "Homebrew 명령을 Terminal에서 열 수 있게 합니다.",
         explainAudioCapture: "믹서가 앱별 볼륨을 조절하고, Dynamic Island의 음악 막대가 음악을 따라 움직이며, 화면 기록에 Mac의 소리를 담을 수 있게 합니다.",
         descSwitcher: "미리보기로 앱과 윈도우 전환",
         descDockPreview: "Dock에 포인터를 올리면 윈도우 미리보기",
@@ -284,6 +282,7 @@ extension FeatureHubStrings {
 extension FeatureHubStrings {
     static let enUS = FeatureHubStrings(
         pageTitle: "Features",
+        searchPlaceholder: "Search features",
         intro: "Install only what you use. Whatever you uninstall disappears from the whole app and stops loading.",
         tabFeatures: "Features",
         tabPermissions: "Permissions",
@@ -316,7 +315,6 @@ extension FeatureHubStrings {
         permFilesAndFolders: "Files & Folders",
         permNotifications: "Notifications",
         permAutomationFinder: "Finder automation",
-        permAutomationTerminal: "Terminal automation",
         permAudioCapture: "App audio",
         explainAccessibility: "Lets features react to clicks and keys, and move windows.",
         explainScreenRecording: "Lets features show window thumbnails and read text on screen.",
@@ -324,7 +322,6 @@ extension FeatureHubStrings {
         explainFilesAndFolders: "Lets WhatsApp downloads cleanup and the experimental organizer inspect your Downloads folder.",
         explainNotifications: "Lets the app notify you about alerts you turned on.",
         explainAutomationFinder: "Lets the app ask Finder to move files for you.",
-        explainAutomationTerminal: "Lets Homebrew commands open in Terminal.",
         explainAudioCapture: "Lets the mixer adjust each app’s volume, the Dynamic Island bars follow the music and screen recordings include the Mac’s sound.",
         descSwitcher: "Switch apps and windows with previews",
         descDockPreview: "Window previews when hovering the Dock",
@@ -406,6 +403,7 @@ extension FeatureHubStrings {
 
     static let ptBR = FeatureHubStrings(
         pageTitle: "Recursos",
+        searchPlaceholder: "Buscar recursos",
         intro: "Instale só o que você usa. O que você desinstalar some do app inteiro e deixa de carregar.",
         tabFeatures: "Recursos",
         tabPermissions: "Permissões",
@@ -438,7 +436,6 @@ extension FeatureHubStrings {
         permFilesAndFolders: "Arquivos e Pastas",
         permNotifications: "Notificações",
         permAutomationFinder: "Automação do Finder",
-        permAutomationTerminal: "Automação do Terminal",
         permAudioCapture: "Áudio dos apps",
         explainAccessibility: "Deixa os recursos reagirem a cliques e teclas e moverem janelas.",
         explainScreenRecording: "Deixa os recursos mostrarem miniaturas de janelas e lerem texto na tela.",
@@ -446,7 +443,6 @@ extension FeatureHubStrings {
         explainFilesAndFolders: "Permite que a limpeza e o organizador experimental do WhatsApp verifiquem a pasta Downloads.",
         explainNotifications: "Deixa o app avisar você sobre os alertas que ligou.",
         explainAutomationFinder: "Deixa o app pedir ao Finder para mover arquivos por você.",
-        explainAutomationTerminal: "Deixa os comandos do Homebrew abrirem no Terminal.",
         explainAudioCapture: "Deixa o mixer ajustar o volume de cada app, as barras da Dynamic Island seguirem a música e as gravações de tela incluírem o som do Mac.",
         descSwitcher: "Troque de app e janela com miniaturas",
         descDockPreview: "Miniaturas das janelas ao passar o mouse no Dock",
@@ -528,6 +524,7 @@ extension FeatureHubStrings {
 
     static let tr = FeatureHubStrings(
         pageTitle: "Özellikler",
+        searchPlaceholder: "Özellikleri ara",
         intro: "Yalnızca kullandıklarınızı yükleyin. Kaldırdıklarınız uygulamanın tamamından kaybolur ve yüklenmeyi bırakır.",
         tabFeatures: "Özellikler",
         tabPermissions: "İzinler",
@@ -560,7 +557,6 @@ extension FeatureHubStrings {
         permFilesAndFolders: "Dosyalar ve Klasörler",
         permNotifications: "Bildirimler",
         permAutomationFinder: "Finder otomasyonu",
-        permAutomationTerminal: "Terminal otomasyonu",
         permAudioCapture: "Uygulama sesi",
         explainAccessibility: "Özelliklerin tıklamalara ve tuşlara tepki vermesini ve pencereleri taşımasını sağlar.",
         explainScreenRecording: "Özelliklerin pencere önizlemeleri göstermesini ve ekrandaki metni okumasını sağlar.",
@@ -568,7 +564,6 @@ extension FeatureHubStrings {
         explainFilesAndFolders: "WhatsApp temizliğinin ve deneysel düzenleyicinin İndirilenler klasörünü denetlemesini sağlar.",
         explainNotifications: "Uygulamanın açtığınız uyarılar için sizi bilgilendirmesini sağlar.",
         explainAutomationFinder: "Uygulamanın Finder’dan sizin için dosya taşımasını istemesini sağlar.",
-        explainAutomationTerminal: "Homebrew komutlarının Terminal’de açılmasını sağlar.",
         explainAudioCapture: "Mikserin her uygulamanın sesini ayarlamasını, çentikteki çubukların müziği izlemesini ve ekran kayıtlarının Mac’in sesini içermesini sağlar.",
         descSwitcher: "Önizlemelerle uygulama ve pencere değiştirin",
         descDockPreview: "Dock üzerine gelince pencere önizlemeleri",
@@ -650,6 +645,7 @@ extension FeatureHubStrings {
 
     static let ru = FeatureHubStrings(
         pageTitle: "Функции",
+        searchPlaceholder: "Поиск функций",
         intro: "Устанавливайте только то, чем пользуетесь. Всё удалённое исчезает из всего приложения и перестаёт загружаться.",
         tabFeatures: "Функции",
         tabPermissions: "Разрешения",
@@ -682,7 +678,6 @@ extension FeatureHubStrings {
         permFilesAndFolders: "Файлы и папки",
         permNotifications: "Уведомления",
         permAutomationFinder: "Автоматизация Finder",
-        permAutomationTerminal: "Автоматизация Терминала",
         permAudioCapture: "Звук приложений",
         explainAccessibility: "Позволяет функциям реагировать на клики и клавиши и перемещать окна.",
         explainScreenRecording: "Позволяет функциям показывать миниатюры окон и читать текст с экрана.",
@@ -690,7 +685,6 @@ extension FeatureHubStrings {
         explainFilesAndFolders: "Разрешает очистке и экспериментальному органайзеру WhatsApp проверять папку «Загрузки».",
         explainNotifications: "Позволяет приложению сообщать о включённых вами оповещениях.",
         explainAutomationFinder: "Позволяет приложению просить Finder перемещать файлы за вас.",
-        explainAutomationTerminal: "Позволяет командам Homebrew открываться в Терминале.",
         explainAudioCapture: "Позволяет микшеру настраивать громкость каждого приложения, полоскам в вырезе следовать музыке, а записям экрана включать звук Mac.",
         descSwitcher: "Переключайте приложения и окна с миниатюрами",
         descDockPreview: "Миниатюры окон при наведении на Dock",
@@ -772,6 +766,7 @@ extension FeatureHubStrings {
 
     static let es = FeatureHubStrings(
         pageTitle: "Funciones",
+        searchPlaceholder: "Buscar funciones",
         intro: "Instala solo lo que usas. Lo que desinstales desaparece de toda la app y deja de cargarse.",
         tabFeatures: "Funciones",
         tabPermissions: "Permisos",
@@ -804,7 +799,6 @@ extension FeatureHubStrings {
         permFilesAndFolders: "Archivos y carpetas",
         permNotifications: "Notificaciones",
         permAutomationFinder: "Automatización del Finder",
-        permAutomationTerminal: "Automatización de Terminal",
         permAudioCapture: "Audio de las apps",
         explainAccessibility: "Permite que las funciones reaccionen a clics y teclas y muevan ventanas.",
         explainScreenRecording: "Permite mostrar miniaturas de ventanas y leer texto en pantalla.",
@@ -812,7 +806,6 @@ extension FeatureHubStrings {
         explainFilesAndFolders: "Permite que la limpieza y el organizador experimental de WhatsApp examinen la carpeta Descargas.",
         explainNotifications: "Permite que la app te avise de las alertas que activaste.",
         explainAutomationFinder: "Permite que la app pida al Finder mover archivos por ti.",
-        explainAutomationTerminal: "Permite que los comandos de Homebrew se abran en Terminal.",
         explainAudioCapture: "Permite que el mezclador ajuste el volumen de cada app, que las barras del Dynamic Island sigan la música y que las grabaciones de pantalla incluyan el sonido del Mac.",
         descSwitcher: "Cambia de app y ventana con miniaturas",
         descDockPreview: "Miniaturas de ventanas al pasar por el Dock",
@@ -894,6 +887,7 @@ extension FeatureHubStrings {
 
     static let sk = FeatureHubStrings(
         pageTitle: "Funkcie",
+        searchPlaceholder: "Hľadať funkcie",
         intro: "Nainštalujte len to, čo používate. Čokoľvek odinštalujete, zmizne z celej aplikácie a prestane sa načítavať.",
         tabFeatures: "Funkcie",
         tabPermissions: "Povolenia",
@@ -926,7 +920,6 @@ extension FeatureHubStrings {
         permFilesAndFolders: "Súbory a priečinky",
         permNotifications: "Hlásenia",
         permAutomationFinder: "Automatizácia Findera",
-        permAutomationTerminal: "Automatizácia Terminálu",
         permAudioCapture: "Zvuk aplikácií",
         explainAccessibility: "Umožňuje funkciám reagovať na kliknutia a klávesy a presúvať okná.",
         explainScreenRecording: "Umožňuje funkciám zobrazovať miniatúry okien a čítať text na obrazovke.",
@@ -934,7 +927,6 @@ extension FeatureHubStrings {
         explainFilesAndFolders: "Umožňuje čisteniu stiahnutých súborov z WhatsAppu a experimentálnemu organizátoru skontrolovať priečinok Stiahnuté.",
         explainNotifications: "Umožňuje aplikácii upozorňovať vás na hlásenia, ktoré ste zapli.",
         explainAutomationFinder: "Umožňuje aplikácii požiadať Finder, aby za vás presunul súbory.",
-        explainAutomationTerminal: "Umožňuje otvárať príkazy Homebrew v aplikácii Terminál.",
         explainAudioCapture: "Umožňuje mixéru upravovať hlasitosť jednotlivých aplikácií, pruhom v Dynamic Island sledovať hudbu a nahrávkam obrazovky zachytiť zvuk Macu.",
         descSwitcher: "Prepínanie aplikácií a okien s náhľadmi",
         descDockPreview: "Náhľady okien pri prejdení kurzorom nad Dockom",
@@ -1016,6 +1008,7 @@ extension FeatureHubStrings {
 
     static let de = FeatureHubStrings(
         pageTitle: "Funktionen",
+        searchPlaceholder: "Funktionen suchen",
         intro: "Installiere nur, was du nutzt. Alles Deinstallierte verschwindet aus der ganzen App und lädt nicht mehr.",
         tabFeatures: "Funktionen",
         tabPermissions: "Berechtigungen",
@@ -1048,7 +1041,6 @@ extension FeatureHubStrings {
         permFilesAndFolders: "Dateien & Ordner",
         permNotifications: "Mitteilungen",
         permAutomationFinder: "Finder-Automation",
-        permAutomationTerminal: "Terminal-Automation",
         permAudioCapture: "App-Audio",
         explainAccessibility: "Lässt Funktionen auf Klicks und Tasten reagieren und Fenster bewegen.",
         explainScreenRecording: "Lässt Funktionen Fenstervorschauen zeigen und Text vom Bildschirm lesen.",
@@ -1056,7 +1048,6 @@ extension FeatureHubStrings {
         explainFilesAndFolders: "Erlaubt der WhatsApp-Bereinigung und dem experimentellen Organizer, den Downloads-Ordner zu prüfen.",
         explainNotifications: "Lässt die App dich über aktivierte Warnungen informieren.",
         explainAutomationFinder: "Lässt die App den Finder bitten, Dateien für dich zu bewegen.",
-        explainAutomationTerminal: "Lässt Homebrew-Befehle im Terminal öffnen.",
         explainAudioCapture: "Lässt den Mixer die Lautstärke jeder App regeln, die Balken im Dynamic Island der Musik folgen und Bildschirmaufnahmen den Ton des Mac aufnehmen.",
         descSwitcher: "Apps und Fenster mit Vorschauen wechseln",
         descDockPreview: "Fenstervorschauen beim Zeigen aufs Dock",
@@ -1138,6 +1129,7 @@ extension FeatureHubStrings {
 
     static let fr = FeatureHubStrings(
         pageTitle: "Fonctions",
+        searchPlaceholder: "Rechercher une fonction",
         intro: "N’installez que ce que vous utilisez. Tout ce qui est désinstallé disparaît de toute l’app et ne se charge plus.",
         tabFeatures: "Fonctions",
         tabPermissions: "Autorisations",
@@ -1170,7 +1162,6 @@ extension FeatureHubStrings {
         permFilesAndFolders: "Fichiers et dossiers",
         permNotifications: "Notifications",
         permAutomationFinder: "Automatisation du Finder",
-        permAutomationTerminal: "Automatisation du Terminal",
         permAudioCapture: "Audio des apps",
         explainAccessibility: "Permet aux fonctions de réagir aux clics et touches et de déplacer les fenêtres.",
         explainScreenRecording: "Permet d’afficher des aperçus de fenêtres et de lire le texte à l’écran.",
@@ -1178,7 +1169,6 @@ extension FeatureHubStrings {
         explainFilesAndFolders: "Autorise le nettoyage et l’organisateur expérimental WhatsApp à examiner le dossier Téléchargements.",
         explainNotifications: "Permet à l’app de vous prévenir des alertes que vous avez activées.",
         explainAutomationFinder: "Permet à l’app de demander au Finder de déplacer des fichiers pour vous.",
-        explainAutomationTerminal: "Permet aux commandes Homebrew de s’ouvrir dans le Terminal.",
         explainAudioCapture: "Permet au mixeur d’ajuster le volume de chaque app, aux barres du Dynamic Island de suivre la musique et aux enregistrements d’écran d’inclure le son du Mac.",
         descSwitcher: "Changez d’app et de fenêtre avec des aperçus",
         descDockPreview: "Aperçus des fenêtres au survol du Dock",
@@ -1260,6 +1250,7 @@ extension FeatureHubStrings {
 
     static let it = FeatureHubStrings(
         pageTitle: "Funzioni",
+        searchPlaceholder: "Cerca funzioni",
         intro: "Installa solo ciò che usi. Ciò che disinstalli sparisce dall’intera app e smette di caricarsi.",
         tabFeatures: "Funzioni",
         tabPermissions: "Permessi",
@@ -1292,7 +1283,6 @@ extension FeatureHubStrings {
         permFilesAndFolders: "File e cartelle",
         permNotifications: "Notifiche",
         permAutomationFinder: "Automazione del Finder",
-        permAutomationTerminal: "Automazione del Terminale",
         permAudioCapture: "Audio delle app",
         explainAccessibility: "Permette alle funzioni di reagire a clic e tasti e spostare finestre.",
         explainScreenRecording: "Permette di mostrare anteprime delle finestre e leggere il testo sullo schermo.",
@@ -1300,7 +1290,6 @@ extension FeatureHubStrings {
         explainFilesAndFolders: "Consente alla pulizia e all’organizzatore sperimentale di WhatsApp di controllare la cartella Download.",
         explainNotifications: "Permette all’app di avvisarti degli allarmi che hai attivato.",
         explainAutomationFinder: "Permette all’app di chiedere al Finder di spostare file per te.",
-        explainAutomationTerminal: "Permette ai comandi Homebrew di aprirsi nel Terminale.",
         explainAudioCapture: "Permette al mixer di regolare il volume di ogni app, alle barre del Dynamic Island di seguire la musica e alle registrazioni dello schermo di includere l’audio del Mac.",
         descSwitcher: "Cambia app e finestra con le anteprime",
         descDockPreview: "Anteprime delle finestre passando sul Dock",
@@ -1382,6 +1371,7 @@ extension FeatureHubStrings {
 
     static let ja = FeatureHubStrings(
         pageTitle: "機能",
+        searchPlaceholder: "機能を検索",
         intro: "使う機能だけをインストール。アンインストールしたものはアプリ全体から消え、読み込まれなくなります。",
         tabFeatures: "機能",
         tabPermissions: "権限",
@@ -1414,7 +1404,6 @@ extension FeatureHubStrings {
         permFilesAndFolders: "ファイルとフォルダ",
         permNotifications: "通知",
         permAutomationFinder: "Finderの自動化",
-        permAutomationTerminal: "ターミナルの自動化",
         permAudioCapture: "アプリのオーディオ",
         explainAccessibility: "機能がクリックやキーに反応し、ウインドウを動かせるようにします。",
         explainScreenRecording: "ウインドウのサムネイル表示や画面上の文字の読み取りを可能にします。",
@@ -1422,7 +1411,6 @@ extension FeatureHubStrings {
         explainFilesAndFolders: "WhatsAppのダウンロード整理と実験的オーガナイザーがダウンロードフォルダを確認できるようにします。",
         explainNotifications: "オンにした警告をアプリが通知できるようにします。",
         explainAutomationFinder: "アプリがFinderにファイル移動を頼めるようにします。",
-        explainAutomationTerminal: "Homebrewのコマンドをターミナルで開けるようにします。",
         explainAudioCapture: "ミキサーがアプリごとの音量を調整し、Dynamic Islandのバーが音楽に合わせて動き、画面収録にMacの音声を含められるようにします。",
         descSwitcher: "プレビュー付きでアプリとウインドウを切り替え",
         descDockPreview: "Dockにポインタを重ねるとウインドウをプレビュー",
@@ -1504,6 +1492,7 @@ extension FeatureHubStrings {
 
     static let zhHans = FeatureHubStrings(
         pageTitle: "功能",
+        searchPlaceholder: "搜索功能",
         intro: "只安装你会用到的功能。卸载的功能会从整个 App 中消失，不再加载。",
         tabFeatures: "功能",
         tabPermissions: "权限",
@@ -1536,7 +1525,6 @@ extension FeatureHubStrings {
         permFilesAndFolders: "文件与文件夹",
         permNotifications: "通知",
         permAutomationFinder: "访达自动化",
-        permAutomationTerminal: "终端自动化",
         permAudioCapture: "App 音频",
         explainAccessibility: "让功能响应点按和按键，并移动窗口。",
         explainScreenRecording: "让功能显示窗口缩略图并读取屏幕上的文字。",
@@ -1544,7 +1532,6 @@ extension FeatureHubStrings {
         explainFilesAndFolders: "允许 WhatsApp 下载清理和实验性整理器检查下载文件夹。",
         explainNotifications: "让 App 就你开启的警报发出通知。",
         explainAutomationFinder: "让 App 请访达替你移动文件。",
-        explainAutomationTerminal: "让 Homebrew 命令在终端中打开。",
         explainAudioCapture: "让混音器调整每个 App 的音量，让 Dynamic Island 的音柱跟随音乐，并让屏幕录制包含 Mac 的声音。",
         descSwitcher: "带预览地切换 App 和窗口",
         descDockPreview: "悬停程序坞时显示窗口预览",
@@ -1626,6 +1613,7 @@ extension FeatureHubStrings {
 
     static let zhTW = FeatureHubStrings(
         pageTitle: "功能",
+        searchPlaceholder: "搜尋功能",
         intro: "只安裝你會用到的功能。解除安裝的功能會從整個 App 中消失，不再載入。",
         tabFeatures: "功能",
         tabPermissions: "權限",
@@ -1658,7 +1646,6 @@ extension FeatureHubStrings {
         permFilesAndFolders: "檔案與資料夾",
         permNotifications: "通知",
         permAutomationFinder: "Finder 自動化",
-        permAutomationTerminal: "終端機自動化",
         permAudioCapture: "App 音訊",
         explainAccessibility: "讓功能回應點按和按鍵，並移動視窗。",
         explainScreenRecording: "讓功能顯示視窗縮圖並讀取螢幕上的文字。",
@@ -1666,7 +1653,6 @@ extension FeatureHubStrings {
         explainFilesAndFolders: "允許 WhatsApp 下載項目清理和實驗性整理器檢查下載項目資料夾。",
         explainNotifications: "讓 App 就你開啟的警示發出通知。",
         explainAutomationFinder: "讓 App 請 Finder 替你移動檔案。",
-        explainAutomationTerminal: "讓 Homebrew 指令在終端機中打開。",
         explainAudioCapture: "讓混音器調整每個 App 的音量，讓 Dynamic Island 的音柱跟隨音樂，並讓螢幕錄製包含 Mac 的聲音。",
         descSwitcher: "帶預覽地切換 App 和視窗",
         descDockPreview: "游標停在 Dock 上時顯示視窗預覽",
@@ -1748,6 +1734,7 @@ extension FeatureHubStrings {
 
     static let zhHK = FeatureHubStrings(
         pageTitle: "功能",
+        searchPlaceholder: "搜尋功能",
         intro: "只安裝你會用到的功能。解除安裝的功能會從整個 App 消失，不再載入。",
         tabFeatures: "功能",
         tabPermissions: "權限",
@@ -1780,7 +1767,6 @@ extension FeatureHubStrings {
         permFilesAndFolders: "檔案與資料夾",
         permNotifications: "通知",
         permAutomationFinder: "Finder 自動化",
-        permAutomationTerminal: "終端機自動化",
         permAudioCapture: "App 音訊",
         explainAccessibility: "讓功能回應點按和按鍵，並移動視窗。",
         explainScreenRecording: "讓功能顯示視窗縮圖並讀取螢幕上的文字。",
@@ -1788,7 +1774,6 @@ extension FeatureHubStrings {
         explainFilesAndFolders: "允許 WhatsApp 下載項目清理和實驗性整理器檢查下載項目資料夾。",
         explainNotifications: "讓 App 就你開啟的警示發出通知。",
         explainAutomationFinder: "讓 App 請 Finder 代你移動檔案。",
-        explainAutomationTerminal: "讓 Homebrew 指令在終端機開啟。",
         explainAudioCapture: "讓混音器調整每個 App 的音量，讓 Dynamic Island 的音柱跟隨音樂，並讓螢幕錄製包含 Mac 的聲音。",
         descSwitcher: "帶預覽地切換 App 和視窗",
         descDockPreview: "游標停在 Dock 上時顯示視窗預覽",
@@ -1873,6 +1858,7 @@ extension FeatureHubStrings {
 extension FeatureHubStrings {
     static let uk = FeatureHubStrings(
         pageTitle: "Функції",
+        searchPlaceholder: "Пошук функцій",
         intro: "Встановлюйте лише те, чим користуєтесь. Усе видалене зникає з усієї програми та перестає завантажуватися.",
         tabFeatures: "Функції",
         tabPermissions: "Дозволи",
@@ -1905,7 +1891,6 @@ extension FeatureHubStrings {
         permFilesAndFolders: "Файли та папки",
         permNotifications: "Сповіщення",
         permAutomationFinder: "Автоматизація Finder",
-        permAutomationTerminal: "Автоматизація Термінала",
         permAudioCapture: "Звук програм",
         explainAccessibility: "Дозволяє функціям реагувати на клацання та клавіші та переміщати вікна.",
         explainScreenRecording: "Дозволяє функціям показувати мініатюри вікон та читати текст на екрані.",
@@ -1913,7 +1898,6 @@ extension FeatureHubStrings {
         explainFilesAndFolders: "Дозволяє очищенню завантажень WhatsApp та експериментальному органайзеру перевіряти папку «Викачане».",
         explainNotifications: "Дозволяє програмі сповіщати вас про увімкнені оповіщення.",
         explainAutomationFinder: "Дозволяє програмі просити Finder переміщати файли за вас.",
-        explainAutomationTerminal: "Дозволяє командам Homebrew відкриватися в Терміналі.",
         explainAudioCapture: "Дозволяє мікшеру налаштовувати гучність кожної програми, смугам Dynamic Island реагувати на музику, а записам екрана захоплювати звук Mac.",
         descSwitcher: "Перемикайте програми та вікна з прев’ю",
         descDockPreview: "Прев’ю вікон при наведенні на Dock",

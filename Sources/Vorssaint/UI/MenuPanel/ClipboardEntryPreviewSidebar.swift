@@ -296,6 +296,10 @@ struct ClipboardEntryPreviewSidebar: View {
                     Button(text.edit) {
                         beginEditing(entry)
                     }
+                } else if ClipboardHistoryImageSupport.canEdit(entry), AppFeature.screenshot.isAvailable {
+                    Button(text.edit) {
+                        ClipboardHistoryService.shared.editImage(entry)
+                    }
                 }
                 if ClipboardImageExport.source(for: entry) != nil {
                     Button {
@@ -346,7 +350,6 @@ struct ClipboardEntryPreviewSidebar: View {
         let languages = MediaSupport.recognitionLanguages(for: l10n.language.rawValue)
         let removeLineBreaks = UserDefaults.standard.bool(forKey: DefaultsKey.screenOCRRemoveLineBreaks)
         let pasteboardChangeCount = NSPasteboard.general.changeCount
-        let strings = l10n.s
         Task { @MainActor in
             let outcome = await Task.detached(priority: .userInitiated) { () -> ScreenTextService.Outcome in
                 // Full size, as Screen OCR reads its capture, so small text
@@ -365,24 +368,27 @@ struct ClipboardEntryPreviewSidebar: View {
                                                  removeLineBreaks: removeLineBreaks,
                                                  fallbackLanguages: languages)
             }.value
-            // A recognition started later, or anything copied meanwhile, is
-            // newer than this answer, and Screen OCR turned off drops it.
-            let isLatest = recognizingEntryID == entry.id
-            if isLatest { recognizingEntryID = nil }
-            guard isLatest, pasteboardChangeCount == NSPasteboard.general.changeCount,
-                  AppFeature.screenOCR.isAvailable else { return }
-            if case .text(let recognized) = outcome {
-                ScreenTextService.copyToPasteboard(recognized)
-                QuickToolHUD.show(icon: "text.viewfinder", message: strings.ocrCopied)
-            } else {
-                QuickToolHUD.show(icon: "text.viewfinder", message: strings.ocrNoText)
-            }
+            finishCopyText(outcome, entryID: entry.id, pasteboardChangeCount: pasteboardChangeCount)
+        }
+    }
+
+    private func finishCopyText(_ outcome: ScreenTextService.Outcome, entryID: UUID,
+                                pasteboardChangeCount: Int) {
+        guard recognizingEntryID == entryID else { return }
+        recognizingEntryID = nil
+        guard pasteboardChangeCount == NSPasteboard.general.changeCount,
+              AppFeature.screenOCR.isAvailable else { return }
+        if case .text(let recognized) = outcome {
+            ScreenTextService.copyAndConfirm(recognized)
+        } else {
+            QuickToolHUD.show(icon: "text.viewfinder", message: l10n.s.ocrNoText)
         }
     }
 
     private func beginEditing(_ entry: ClipboardHistoryEntry) {
         draft = entry.text
         editingEntryID = entry.id
+        ClipboardHistoryService.shared.editingEntryID = entry.id
         isEditing = true
         DispatchQueue.main.async { editorFocused = true }
     }
@@ -390,6 +396,7 @@ struct ClipboardEntryPreviewSidebar: View {
     private func cancelEditing() {
         editorFocused = false
         editingEntryID = nil
+        ClipboardHistoryService.shared.editingEntryID = nil
         draft = ""
         isEditing = false
     }

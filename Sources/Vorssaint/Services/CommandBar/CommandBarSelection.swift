@@ -16,24 +16,40 @@ enum CommandBarSelectionReader {
     /// retype it would be slower than doing it by hand.
     static let maximumLength = 20_000
 
-    /// The selected text of the app that had focus when the bar opened.
-    /// Blocking, so callers run it off the main thread. Pass that app
-    /// explicitly: after `makeKey()` the frontmost process can already be
-    /// us, and an empty read then drops Improve writing and the rest.
-    /// Empty when nothing is selected, when the app does not tell
-    /// Accessibility what is selected, or when the target is us.
-    static func readSelectedText(from app: NSRunningApplication? = nil) -> String {
-        guard AXIsProcessTrusted() else { return "" }
-        let target = resolvedTarget(app)
-        guard let target, target.bundleIdentifier != Bundle.main.bundleIdentifier else { return "" }
+    /// The selected text of the app that had focus when the bar opened:
+    /// trimmed, and exactly as the app holds it. Blocking, so callers run it
+    /// off the main thread. Pass that app explicitly: after `makeKey()` the
+    /// frontmost process can already be us, and an empty read then drops
+    /// Improve writing and the rest. Empty when nothing is selected, when the
+    /// app does not tell Accessibility what is selected, or when the target is
+    /// us. `typesOver` is false for a web page read through a text marker
+    /// range: typed letters reach the page, not the selection.
+    static func readSelection(from app: NSRunningApplication? = nil)
+        -> (text: String, exact: String, typesOver: Bool) {
+        guard AXIsProcessTrusted() else { return ("", "", false) }
+        guard let target = resolvedTarget(app),
+              target.bundleIdentifier != Bundle.main.bundleIdentifier else { return ("", "", false) }
+        if let selection = SelectedTextReader.read(processID: target.processIdentifier) {
+            let trimmed = selection.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty, trimmed.count <= maximumLength {
+                return (trimmed, selection.text, !selection.fromTextMarkers)
+            }
+        }
+        // Apps that keep the selection below the focused element, in the
+        // focused window or behind a selected range only: walk for it.
         // Asked of the app that held the selection, not of the system-wide
         // element: a timeout set on the system-wide element is the DEFAULT
         // FOR THE WHOLE PROCESS, and every other Accessibility call in the
         // app would inherit this short leash for the rest of the session.
         let element = AXUIElementCreateApplication(target.processIdentifier)
         AXUIElementSetMessagingTimeout(element, 0.55)
-        if let text = selection(fromApplication: element) { return text }
-        return ""
+        if let text = selection(fromApplication: element) { return (text, text, true) }
+        return ("", "", false)
+    }
+
+    /// The trimmed selection alone, for Quick AI and the writing actions.
+    static func readSelectedText(from app: NSRunningApplication? = nil) -> String {
+        readSelection(from: app).text
     }
 
     private static func resolvedTarget(_ app: NSRunningApplication?) -> NSRunningApplication? {

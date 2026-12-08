@@ -5,6 +5,7 @@ import AppKit
 import ApplicationServices
 import Carbon.HIToolbox
 import QuartzCore
+import Combine
 import SwiftUI
 
 /// The command bar: one floating field, summoned by a global shortcut, that
@@ -72,6 +73,7 @@ final class CommandBarService: ObservableObject {
     @Published var query = "" {
         didSet {
             guard query != oldValue else { return }
+            stopClipboardSearch()
             uninstallWarning = nil
             uninstallFinderRequestID = nil
             if mode.isUninstallFlow {
@@ -104,9 +106,20 @@ final class CommandBarService: ObservableObject {
     /// above the list are about to act on.
     @Published private(set) var selectionPreview = ""
     @Published private(set) var selectedIndex = 0
+    /// How many columns the emoji grid is showing. The view measures the real
+    /// layout and reports it here; the arrow keys read it to walk a row instead
+    /// of a list. Zero outside the grid, where arrows mean what they always did.
+    @Published var emojiGridColumns = 0
     @Published private(set) var mode: Mode = .search
     @Published private(set) var presentationID = UUID()
     @Published private(set) var shortcutRegistrationFailed = false
+    /// Whether the emoji key's own registration was refused, because another
+    /// app got to the combination first. Shown in Settings so the key is not
+    /// a mystery.
+    @Published private(set) var emojiShortcutRegistrationFailed = false
+    /// Set when a sync switched the emoji key off because macOS answers its
+    /// combination and the take-over was never agreed. Settings says why.
+    @Published private(set) var emojiShortcutSwitchedOff = false
     /// Rows whose own combination the system refused, because another app got
     /// there first. Shown in Settings so the key is not a mystery.
     @Published private(set) var refusedRowShortcutKeys: Set<String> = []
@@ -146,11 +159,20 @@ final class CommandBarService: ObservableObject {
     var farewell = NotchMascotMood.wink
 
     private let hotkey = QuickToolHotkey(id: 20)
-    private var rowHotkeys: [QuickToolHotkey] = []
+    /// The emoji grid's own key. Unlike the bar's field key this one never
+    /// opens the field: it lands on the tiles, and takes the combination over
+    /// from the system emoji picker when the person accepts the offer.
+    /// Id 11 sits outside the 25+ range the capture tools count up from —
+    /// the shared handler routes by id, so a shared id would let the
+    /// capture tools' sync drop this hotkey out of its route.
+    private let emojiHotkey = QuickToolHotkey(id: 11)
+    private var rowHotkeys: [String: QuickToolHotkey] = [:]
     private var panel: NSPanel?
     private var appearanceGeneration = 0
     private var lastLaidOutCompact: Bool?
     private var keyMonitor: Any?
+    /// The keyUp twin of `keyMonitor`, for the fallback drain's debts.
+    private var keyUpMonitor: Any?
     private var outsideClickMonitor: Any?
     private var localClickMonitor: Any?
     private var flagsMonitor: Any?
@@ -169,6 +191,9 @@ final class CommandBarService: ObservableObject {
     private var entriesByStableKey: [String: CommandBarEntry] = [:]
     private var presentationLifecycle = CommandBarPresentationLifecycle()
     private var deferredRowShortcut = CommandBarDeferredRowShortcut()
+    /// The emoji key's warning state across syncs, so a reason Settings is
+    /// showing is not erased by the sync that the toggle's own change causes.
+    private var emojiShortcutState = CommandBarEmojiShortcutState()
     @Published private(set) var appEntries: [CommandBarEntry] = [] {
         didSet { foldedSections[.apps] = nil }
     }
@@ -179,12 +204,24 @@ final class CommandBarService: ObservableObject {
     /// The raw scan is what gets cached; the rows are rebuilt on every open so
     /// the live dot and the running apps are never a stale picture.
     private var cachedApps: [InstalledApps.InstalledApp] = []
+    /// The opening whose answers are waiting on the coalesced rebuild.
+    private var pendingAnswerRefresh: UUID?
     @Published private(set) var appsLoading = false
     private var pendingAppShortcut = CommandBarRowShortcuts.PendingAppLaunch()
     private var windowsLoading = false
     private var windowsLoadedAt: Date?
     private var menuEntries: [CommandBarEntry] = [] { didSet { foldedSections[.menus] = nil } }
-    private var emojiEntries: [CommandBarEntry] = [] { didSet { foldedSections[.emoji] = nil } }
+    private var emojiEntries: [CommandBarEntry] = [] {
+        didSet {
+            foldedSections[.emoji] = nil
+            emojiBaseFold = nil
+        }
+    }
+    /// The emoji rows' folded text without aliases. Unlike every other
+    /// folded copy it survives the panel closing: it is the same fixed list
+    /// for everyone, nothing typed or seen, and refolding it was most of the
+    /// first index on every opening.
+    private var emojiBaseFold: [(title: String, keywords: String)]?
     /// The Mac's own Settings panes, scanned once per launch. The language
     /// they were built in comes with them, because the words they answer to
     /// are translated and a change of language has to reread them.
@@ -268,6 +305,7 @@ final class CommandBarService: ObservableObject {
     private init() {
         queryHabitStore.reload(UserDefaults.standard.string(forKey: DefaultsKey.commandBarQueryHabits))
         hotkey.onPress = { [weak self] in self?.toggle() }
+        emojiHotkey.onPress = { [weak self] in self?.toggleEmoji() }
         scriptRunner.onResult = { [weak self] in self?.refreshResults() }
         fileSearch.onResult = { [weak self] in self?.refreshResults() }
     }
@@ -282,22 +320,9 @@ final class CommandBarService: ObservableObject {
                                             fallback: .commandBarDefault)
         shortcutRegistrationFailed = !hotkey.sync(enabled: enabled, shortcut: shortcut,
                                                   storageKey: DefaultsKey.commandBarShortcut)
+        syncEmojiShortcut()
         reloadPreferenceCaches()
         syncRowHotkeys()
-        if available {
-            // Build the one view tree after launch, outside the keystroke that
-            // asks to see it for the first time, and lay it out: a window draws
-            // itself before it first appears, and keys typed meanwhile would
-            // still reach the app in front.
-            DispatchQueue.main.async { [weak self] in
-                guard AppFeature.commandBar.isAvailable, let self else { return }
-                let panel = self.ensurePanel()
-                if !panel.isVisible {
-                    panel.contentViewController?.view.layoutSubtreeIfNeeded()
-                    panel.display()
-                }
-            }
-        }
         if !available {
             hide()
             panel = nil
@@ -332,8 +357,9 @@ final class CommandBarService: ObservableObject {
     func suspend() {
         pendingAppShortcut.cancel()
         hotkey.unregister()
-        for hotkey in rowHotkeys { hotkey.unregister() }
-        rowHotkeys = []
+        emojiHotkey.unregister()
+        for hotkey in rowHotkeys.values { hotkey.unregister() }
+        rowHotkeys = [:]
         hide()
         cancelPendingRestart()
     }
@@ -346,12 +372,80 @@ final class CommandBarService: ObservableObject {
         isVisible ? hide() : show()
     }
 
+    /// The emoji key's own entry: never the bare field, always the grid. The
+    /// same flip as `toggle`, with the category pre-armed before the results
+    /// read it. A source the person switched off has no grid to open, and its
+    /// key is released, so nothing here can insert an emoji behind their back.
+    func toggleEmoji() {
+        guard AppFeature.commandBar.isAvailable, isEnabled(.emoji) else { return }
+        if isVisible, activeCategory == .emoji {
+            hide()
+            return
+        }
+        show()
+        activeCategory = .emoji
+        selectedID = nil
+        lastRankedQuery = nil
+        refreshResults()
+    }
+
+    /// The emoji grid key's registration, mirroring the field key's: an
+    /// enabled shortcut claims itself, and a disable hands it back. A refusal
+    /// from macOS is not swallowed: Settings names it beside the toggle. A
+    /// macOS key whose take-over was never agreed is put back down here too —
+    /// a restored backup or an older build's leftovers must not register
+    /// beside the system picker; the toggle asks for the take-over again. The
+    /// question is the same one Settings asks: keys this app holds count as
+    /// macOS's, so the two paths can never disagree about arming. A source the
+    /// person switched off releases the key with the rows it would insert, and
+    /// the reason a sync gives up the key outlives that sync's own toggle
+    /// change, which arrives as a second sync a moment later.
+    func syncEmojiShortcut() {
+        let available = AppFeature.commandBar.isAvailable
+        let shortcut = GlobalShortcut.saved(for: DefaultsKey.commandBarEmojiShortcut,
+                                            fallback: .commandBarEmojiDefault)
+        let wanted = UserDefaults.standard.bool(forKey: DefaultsKey.commandBarEmojiShortcutEnabled)
+        let sourceEnabled = CommandBarPreferences.isEnabled(
+            .emoji,
+            disabledRaw: UserDefaults.standard.string(forKey: DefaultsKey.commandBarDisabledSources) ?? "")
+        var mayArm = false
+        if available, sourceEnabled, wanted {
+            mayArm = SystemShortcutTakeoverSupport.emojiShortcutMayArm(
+                conflictsWithMacOS: SystemShortcutTakeover.conflictsWithMacOS(
+                    shortcut, for: .commandBarEmoji),
+                takenOver: SystemShortcutTakeover.isTakenOver(DefaultsKey.commandBarEmojiShortcut, for: shortcut))
+        }
+        let resolution = emojiShortcutState.resolve(wanted: wanted, sourceEnabled: sourceEnabled,
+                                                    available: available, mayArm: mayArm)
+        emojiShortcutSwitchedOff = emojiShortcutState.switchedOff
+        if resolution == .switchedOffForTakeOver {
+            UserDefaults.standard.set(false, forKey: DefaultsKey.commandBarEmojiShortcutEnabled)
+        }
+        // Synced on both turns of the toggle: the unregister on the way off is
+        // what hands ⌃⌘Space back to the system picker.
+        let registered = emojiHotkey.sync(enabled: resolution == .armed, shortcut: shortcut,
+                                          storageKey: DefaultsKey.commandBarEmojiShortcut)
+        emojiShortcutRegistrationFailed = resolution == .armed && !registered
+    }
+
+    /// The person changed the key or acknowledged the reason Settings showed:
+    /// retire it. A sync that finds the key still unable to arm states it again.
+    func acknowledgeEmojiShortcutSwitchOff() {
+        emojiShortcutState.acknowledge()
+        emojiShortcutSwitchedOff = false
+    }
+
     func show() {
         show(promptingFor: nil)
     }
 
     private func show(promptingFor stableKey: String?) {
         guard AppFeature.commandBar.isAvailable else { return }
+        // A shortcut that opens the bar or the grid over an uninstall review
+        // would strand the selected app and its checklist in the shared
+        // uninstaller, the way hide() once skipped the same exit. Leaving the
+        // review first is the one cleanup every opening owes it.
+        exitUninstallReviewIfNeeded()
         let panel = ensurePanel()
         // The window that shows the bar takes the keyboard before anything is
         // prepared, so keys typed right after the shortcut wait in this app
@@ -575,7 +669,25 @@ final class CommandBarService: ObservableObject {
         hide()
     }
 
+    /// The exit an uninstall review owes the shared uninstaller, whatever
+    /// opens over it: the selected app and its scanned checklist go, while a
+    /// removal - Homebrew or plain - that is still actually running in the
+    /// background stays.
+    private func exitUninstallReviewIfNeeded() {
+        switch mode {
+        case .uninstallReview, .uninstallHomebrewConfirm:
+            let uninstaller = AppUninstaller.shared
+            if !uninstaller.isRemoving {
+                uninstaller.reset()
+            }
+        default:
+            break
+        }
+    }
+
     func hide() {
+        stopClipboardSearch()
+        micMuteChanges = nil
         // Cleared first, so the island closing under the bar does not close it again.
         let presented = presentation
         presentation = .window
@@ -590,6 +702,12 @@ final class CommandBarService: ObservableObject {
         // back, or the whole app would go quiet until the next relaunch.
         if case .capturingShortcut = mode { endCapturingShortcut() }
         if case .quickAI = mode { QuickAIService.shared.cancel() }
+        // Without the tap the monitors own the fallback debts; with the panel
+        // gone they stop seeing events, so the debts would only swallow
+        // fresh presses of keys the keyboard no longer holds. (A physical
+        // hold survives the close in frontmost-app land — the one leak the
+        // fallback path cannot cover, and the reason the tap is preferred.)
+        if !recordingTapAvailable { fallbackRouter.reset() }
         // Clearing the field on the way out would otherwise rebuild the whole
         // browse list for a panel nobody can see.
         isTearingDown = true
@@ -611,17 +729,7 @@ final class CommandBarService: ObservableObject {
         // click) skipped the reset stepBack() does for the same mode.
         // AppUninstaller kept its selected target and scanned checklist,
         // which then showed up unprompted in Settings and the menu panel.
-        // Guarded the same way: don't tear down a removal, Homebrew or
-        // plain, that is still actually running in the background.
-        switch mode {
-        case .uninstallReview, .uninstallHomebrewConfirm:
-            let uninstaller = AppUninstaller.shared
-            if !uninstaller.isRemoving {
-                uninstaller.reset()
-            }
-        default:
-            break
-        }
+        exitUninstallReviewIfNeeded()
         mode = .search
         uninstallFinderRequestID = nil
         // A selection belongs to the moment the bar was opened. Keeping it
@@ -846,9 +954,11 @@ final class CommandBarService: ObservableObject {
         CommandBarRowShortcuts.takeOverDecision(
             shortcut, for: entry.stableKey, in: rowShortcuts,
             conflictsWithMacOS: SystemShortcutTakeover.conflictsWithMacOS(shortcut),
-            isTakenOver: SystemShortcutTakeover.isTakenOver)
+            isTakenOver: { SystemShortcutTakeover.isTakenOver($0) })
     }
 
+    /// The one write path for a row binding: the ordinary save, the offer's
+    /// acceptance and the removal all land here.
     private func storeRowShortcut(_ shortcut: GlobalShortcut?, forKey key: String) {
         let next = CommandBarRowShortcuts.setting(shortcut, for: key, in: rowShortcuts)
         UserDefaults.standard.set(CommandBarRowShortcuts.encode(next),
@@ -884,8 +994,8 @@ final class CommandBarService: ObservableObject {
     /// quick tools so the two can never collide.
     private func syncRowHotkeys() {
         let wanted = AppFeature.commandBar.isAvailable ? rowShortcuts : [:]
-        for hotkey in rowHotkeys { hotkey.unregister() }
-        rowHotkeys = []
+        for hotkey in rowHotkeys.values { hotkey.unregister() }
+        rowHotkeys = [:]
         var index: UInt32 = 0
         var refused: Set<String> = []
         for (key, shortcut) in wanted.sorted(by: { $0.key < $1.key })
@@ -898,10 +1008,39 @@ final class CommandBarService: ObservableObject {
                             storageKey: CommandBarRowShortcuts.takeOverKey(for: key)) {
                 refused.insert(key)
             }
-            rowHotkeys.append(hotkey)
+            rowHotkeys[key] = hotkey
             index += 1
         }
         if refused != refusedRowShortcutKeys { refusedRowShortcutKeys = refused }
+        // A shortcut can be pressed before the first panel and its field finish
+        // drawing. Prepare them now so immediate typing reaches the bar.
+        guard needsPreparedPanel else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.needsPreparedPanel else { return }
+            let panel = self.ensurePanel()
+            guard !panel.isVisible else { return }
+            panel.contentViewController?.view.layoutSubtreeIfNeeded()
+            panel.display()
+        }
+    }
+
+    private var needsPreparedPanel: Bool {
+        guard AppFeature.commandBar.isAvailable else { return false }
+        let fieldKeyIsLive = hotkey.isRegistered
+            && UserDefaults.standard.bool(forKey: DefaultsKey.commandBarShortcutEnabled)
+        // The grid key opens the panel on the tiles, without the field. Its
+        // first press still has to find a prepared panel so keys typed right
+        // after it reach the search field, as the bar key's already do.
+        let gridKeyIsLive = emojiHotkey.isRegistered
+            && UserDefaults.standard.bool(forKey: DefaultsKey.commandBarEmojiShortcutEnabled)
+        // App shortcuts launch or hide their app directly. Treat other rows
+        // as possible prompts without building the catalog to find out.
+        let promptRowKeyIsLive = rowHotkeys.contains {
+            $0.value.isRegistered && CommandBarPreferences.source(ofRowID: $0.key) != .apps
+        }
+        return CommandBarPanelPreparation.needsPanel(fieldKeyIsLive: fieldKeyIsLive,
+                                                     gridKeyIsLive: gridKeyIsLive,
+                                                     promptRowKeyIsLive: promptRowKeyIsLive)
     }
 
     /// Runs a row from its own combination, with no bar involved. Runnable
@@ -944,17 +1083,19 @@ final class CommandBarService: ObservableObject {
         // An app already in front hides on its own combination, so one key
         // brings it forward and puts it away. With the bar open, the key
         // opens the app instead: the panel never takes focus, so the app
-        // underneath is still active. A hide the app refuses falls through to
-        // opening it, as before. Launcher-style apps can misreport isActive,
-        // so the workspace's frontmost app is the tiebreaker, as for the Dock.
+        // underneath is still active. The result of hide() is not a verdict:
+        // macOS can return false while the app goes on to hide, and opening
+        // it on that answer would bring it straight back. Launcher-style apps
+        // can misreport isActive, so the workspace's frontmost app is the
+        // tiebreaker, as for the Dock.
         if !isVisible, let app = installedApp(for: entry), let running = runningApplication(for: app),
            CommandBarRowShortcuts.hidesAppInFront(
                isFrontmost: running.isActive
                    || NSWorkspace.shared.frontmostApplication?.processIdentifier == running.processIdentifier,
                isHidden: running.isHidden,
                ownsFrontWindow: WindowServerSupport.frontWindowOwner(
-                   in: WindowServerSupport.onScreenWindowInfo()) == running.processIdentifier),
-           running.hide() {
+                   in: WindowServerSupport.onScreenWindowInfo()) == running.processIdentifier) {
+            running.hide()
             return
         }
         if isVisible { hide() }
@@ -976,6 +1117,9 @@ final class CommandBarService: ObservableObject {
     /// The text the person had selected when the bar opened, for the rows and
     /// the saved destinations that act on it.
     private(set) var selectedText = ""
+    /// The selection exactly as the app holds it, and whether typing replaces it.
+    private var selectedExactText = ""
+    private var selectedTextTypesOver = true
 
     /// Puts text in the field and leaves the bar open, so the person can finish
     /// typing what a saved search needs.
@@ -1025,6 +1169,15 @@ final class CommandBarService: ObservableObject {
     func goHome() {
         if !query.isEmpty { query = "" }
         if activeCategory != nil { setCategory(nil) }
+    }
+
+    /// The emoji grid's own door, from the row the search offers: the query
+    /// that found the door is left at the threshold, so the grid opens as the
+    /// full browse instead of a search-results list.
+    func openEmojiGrid() {
+        if !isVisible { show() }
+        query = ""
+        setCategory(.emoji)
     }
 
     func setCategory(_ source: CommandBarSource?) {
@@ -1349,9 +1502,61 @@ final class CommandBarService: ObservableObject {
         refreshResults()
     }
 
+    /// Storage, battery, memory and Wi-Fi answer within a few milliseconds
+    /// of each other right after the bar opens, and each used to rebuild the
+    /// whole catalog and rank it again on its own. One rebuild covers them all.
+    private func scheduleAnswerRefresh(for id: UUID) {
+        // The latest opening wins: a reopen inside the window must not be
+        // dropped because a rebuild was already queued for the one before.
+        let alreadyQueued = pendingAnswerRefresh != nil
+        pendingAnswerRefresh = id
+        guard !alreadyQueued else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { [weak self] in
+            guard let self, let id = self.pendingAnswerRefresh else { return }
+            self.pendingAnswerRefresh = nil
+            guard self.presentationLifecycle.acceptsSharedCacheCompletion(
+                startedBy: id, currentID: self.presentationID,
+                isVisible: self.isVisible) else { return }
+            self.rebuildCatalog()
+            self.refreshResults()
+        }
+    }
+
+    private struct EmojiInputs: Equatable {
+        let language: AppLanguage
+        let skinTone: String
+        let accessibility: Bool
+    }
+    private var builtEmojiInputs: EmojiInputs?
+    private var micMuteChanges: AnyCancellable?
+
     private func rebuildCatalog(index: Bool = true) {
+        if isVisible && AppFeature.micMute.isAvailable {
+            if micMuteChanges == nil {
+                let mic = MicMuteService.shared
+                micMuteChanges = mic.$isMuted.combineLatest(mic.$warning)
+                    .dropFirst()
+                    .sink { [weak self] _ in
+                        guard let self else { return }
+                        self.scheduleAnswerRefresh(for: self.presentationID)
+                    }
+            }
+        } else {
+            micMuteChanges = nil
+        }
         catalog = CommandBarCatalog.build(automationDenied: finderAutomationDenied)
-        emojiEntries = CommandBarCatalog.emojiEntries(bar: FeatureStrings.commandBar(L10n.shared.language))
+        // The emoji rows are most of the pool and depend on nothing the
+        // catalog's other rebuild triggers touch, so they are kept until one
+        // of their own inputs moves. Assigning them again would also drop
+        // their folded copy and refold every one.
+        let emojiInputs = EmojiInputs(
+            language: L10n.shared.language,
+            skinTone: UserDefaults.standard.string(forKey: DefaultsKey.commandBarEmojiSkinTone) ?? "",
+            accessibility: Permissions.shared.accessibility)
+        if emojiEntries.isEmpty || emojiInputs != builtEmojiInputs {
+            emojiEntries = CommandBarCatalog.emojiEntries(bar: FeatureStrings.commandBar(L10n.shared.language))
+            builtEmojiInputs = emojiInputs
+        }
         builtLanguage = L10n.shared.language
         if index { indexEntries() }
     }
@@ -1404,11 +1609,25 @@ final class CommandBarService: ObservableObject {
         foldedSections = [:]
     }
 
+    private static func baseFold(_ entry: CommandBarEntry) -> (title: String, keywords: String) {
+        (CommandBarSearch.normalized(entry.matchTitle ?? entry.title),
+         CommandBarSearch.normalized(entry.keywords))
+    }
+
     private func indexEntries() {
         // Folding a thousand titles on every keystroke is the one thing that
         // could make typing feel heavy. It happens here instead, once per list
         // per rebuild: a list nobody assigned again keeps the copy it has.
         let names = aliasCache
+        if foldedSections[.emoji] == nil {
+            let base = emojiBaseFold ?? emojiEntries.map(Self.baseFold)
+            emojiBaseFold = base
+            foldedSections[.emoji] = zip(emojiEntries, base).map { entry, folded in
+                let alias = names[entry.stableKey]
+                    .map { " " + CommandBarSearch.normalized($0) } ?? ""
+                return (folded.title, folded.keywords + alias)
+            }
+        }
         for section in PoolSection.allCases where foldedSections[section] == nil {
             foldedSections[section] = entries(in: section).map { entry in
                 // A name the person gave is searchable text like any other, so
@@ -1456,6 +1675,10 @@ final class CommandBarService: ObservableObject {
 
     private func refreshResults() {
         guard !isTearingDown else { return }
+        if searchedClipboardHistory != nil,
+           !isEnabled(.clipboard) || mode != .search || (activeCategory != nil && activeCategory != .clipboard) {
+            stopClipboardSearch()
+        }
         if presentationLifecycle.isLoadingHome {
             rows = []
             sectionTitles = [:]
@@ -1718,6 +1941,41 @@ final class CommandBarService: ObservableObject {
             CommandBarLinks.rankingTitle(name: entry.title, query: query))
     }
 
+    private weak var searchedClipboardHistory: ClipboardHistoryService?
+    private var clipboardHistoryChanges: AnyCancellable?
+
+    private func observeClipboardSearch(_ history: ClipboardHistoryService) {
+        guard clipboardHistoryChanges == nil else { return }
+        searchedClipboardHistory = history
+        // Published entries change before didSet invalidates the result caches.
+        // Deliver on the next turn and coalesce changes from the same copy or edit.
+        clipboardHistoryChanges = history.$entries.dropFirst().map { _ in () }
+            .debounce(for: .milliseconds(15), scheduler: DispatchQueue.main)
+            .sink { [weak self] in self?.refreshClipboardSearch() }
+    }
+
+    private func refreshClipboardSearch() {
+        guard searchedClipboardHistory != nil, isVisible, mode == .search, isEnabled(.clipboard),
+              activeCategory == nil || activeCategory == .clipboard else { return }
+        refreshResults()
+    }
+
+    private func stopClipboardSearch() {
+        clipboardHistoryChanges = nil
+        searchedClipboardHistory?.cancelSearch(on: .commandBar)
+        searchedClipboardHistory = nil
+    }
+
+
+    private func clipboardRows(matching query: String, bar: CommandBarFeatureStrings,
+                               limit: Int = 4) -> [CommandBarEntry] {
+        guard isEnabled(.clipboard), AppFeature.clipboardHistory.isAvailable else { return [] }
+        observeClipboardSearch(ClipboardHistoryService.shared)
+        return CommandBarCatalog.clipboardEntries(matching: query, bar: bar, limit: limit,
+            onDeferredResults: { [weak self] in self?.refreshClipboardSearch() },
+            paste: { [weak self] in self?.paste($0) })
+    }
+
     private func searchRows(for trimmed: String) -> [CommandBarEntry] {
         let bar = FeatureStrings.commandBar(L10n.shared.language)
         // Inside a category, typing filters that category and nothing else:
@@ -1730,9 +1988,7 @@ final class CommandBarService: ObservableObject {
             fileSearch.cancelPending()
             let hidden = hiddenCache
             let pool = category == .clipboard
-                ? CommandBarCatalog.clipboardEntries(matching: trimmed, bar: bar, limit: 40) {
-                    [weak self] entry in self?.paste(entry)
-                }
+                ? clipboardRows(matching: trimmed, bar: bar, limit: 40)
                 // A row the person hid stays hidden here too; the browse path
                 // filters it and searching inside the category must agree.
                 .filter { !hidden.contains($0.stableKey) }
@@ -1794,9 +2050,7 @@ final class CommandBarService: ObservableObject {
         // A sum is answered, not searched: the result leads and the rest of
         // the list carries on underneath. Its row carries no id prefix of its
         // own, so the switch has to be read here or it would do nothing.
-        let answer = isEnabled(.calculator)
-            ? CommandBarCatalog.answerEntry(for: trimmed, bar: bar)
-            : nil
+        let answer = CommandBarCatalog.answerEntry(for: trimmed, bar: bar, enabled: isEnabled(.calculator))
         // A web address typed into the bar is opened, not searched: the row
         // leads so Return opens it at once, the way a sum's answer does.
         let openURL = CommandBarCatalog.openURLEntry(for: trimmed, bar: bar)
@@ -1855,10 +2109,7 @@ final class CommandBarService: ObservableObject {
 
         // The clipboard is searched with everything that was typed: digits
         // are part of what people look for.
-        let clipboard = CommandBarCatalog.clipboardEntries(matching: trimmed,
-                                                           bar: bar) { [weak self] entry in
-            self?.paste(entry)
-        }
+        let clipboard = clipboardRows(matching: trimmed, bar: bar)
 
         let names = aliasCache
         let pinnedKeys = pinCache
@@ -1883,7 +2134,8 @@ final class CommandBarService: ObservableObject {
         // Quitting an app is a rare, heavy verb: its rows only join the list
         // when the person actually asked to quit something, so they never
         // double the length of an ordinary app search.
-        if CommandBarSearch.matchesVerb(trimmed, in: bar.quitFormat) {
+        if CommandBarSearch.matchesVerb(trimmed, in: [bar.quitFormat,
+                                                      FeatureStrings.commandBar(.enUS).quitFormat]) {
             pool.append(contentsOf: quitEntries)
         }
         // Menu commands are a deep list; below two letters it would bury
@@ -1975,8 +2227,7 @@ final class CommandBarService: ObservableObject {
         if let scriptAnswer { result.append(scriptAnswer) }
         for index in ranked {
             let entry = pool[index]
-            if entry.id.hasPrefix("answer."),
-               firstToken.count < 3 || !CommandBarSearch.normalized(entry.title).hasPrefix(firstToken) {
+            if entry.id.hasPrefix("answer."), !entry.matchesAnswerName(firstToken) {
                 continue
             }
             if let kind = Self.kindLimits.first(where: { entry.id.hasPrefix($0.prefix) }) {
@@ -2005,11 +2256,40 @@ final class CommandBarService: ObservableObject {
         select(next < 0 ? next + rows.count : next)
     }
 
+    /// Walking the emoji grid: Left and Right step over one tile, Up and Down
+    /// jump a whole row — unless the target row stops early, where the walk
+    /// keeps to its edge instead of sliding sideways. Unlike the list, the
+    /// walk clamps at the ends instead of wrapping, the way the keyboard
+    /// reaches through Finder's own icon view.
+    func moveSelectionInGrid(_ dx: Int, _ dy: Int, columns: Int) {
+        select(CommandBarEmojiTileSize.gridTarget(from: selectedIndex,
+                                                  dx: dx, dy: dy,
+                                                  columns: columns, count: rows.count))
+    }
+
+    /// One vertical press, wherever the bar is. The arrows and ⌃N / ⌃P both
+    /// land here: in the grid they move a whole row, and the footer presents
+    /// the two pairs together, so one pair must not move by one tile while the
+    /// other moves by five.
+    private func stepSelection(_ direction: Int) {
+        switch CommandBarEmojiGridNavigation.verticalStep(
+            direction: direction, gridIsNavigable: isEmojiGridNavigable,
+            modeIsActions: isActionsMode) {
+        case .actions(let step):
+            moveActionSelection(step)
+        case .grid(let step):
+            moveSelectionInGrid(0, step, columns: emojiGridColumns)
+        case .list(let step):
+            // Home is the empty bar, not a row: Down leaves it only when there
+            // is something below, while Up keeps its existing reach.
+            if step < 0 || !peekHome() { moveSelection(step) }
+        }
+    }
+
     /// Tab reuses a calculator answer or completes the selected search result.
     func completeSelection() {
         guard case .search = mode, let entry = selectedEntry else { return }
-        if entry.id == "math.result", let result = CommandBarMath.evaluate(query) {
-            let completion = CommandBarMath.reusableExpression(for: result)
+        if let completion = entry.reusableExpression {
             if let editor = panel?.firstResponder as? NSTextView, editor.string == query {
                 // Native replacement keeps undo and puts the caret after the reused value.
                 editor.insertText(completion, replacementRange: NSRange(location: 0, length: (query as NSString).length))
@@ -2143,6 +2423,37 @@ final class CommandBarService: ObservableObject {
 
     var selectedEntry: CommandBarEntry? {
         rows.indices.contains(selectedIndex) ? rows[selectedIndex] : nil
+    }
+
+    /// Whether the emoji grid is what the list area shows: the emoji category,
+    /// browsed empty or filtered by what is typed. The view reports the column
+    /// count on top of this; the arrow keys only walk the grid once it has.
+    var isEmojiGridOpen: Bool {
+        activeCategory == .emoji
+    }
+
+    /// A typed query whose whole result set the emoji catalog produced: the
+    /// grid serves it the same way, so a search of emoji looks like the
+    /// browsing of them. The browser row itself is not catalog produce — its
+    /// title is a bare word, and a grid tile that took it for a glyph would
+    /// draw the word "Emoji" the size of an emoji.
+    var isEmojiResultSet: Bool {
+        activeCategory == nil
+            && !rows.isEmpty
+            && rows.allSatisfy { $0.id != CommandBarPreferences.emojiBrowserRowID
+                                 && (CommandBarSource.emoji.idPrefix.map($0.id.hasPrefix) ?? false) }
+    }
+
+    /// Whether the arrow keys walk the tiles: the grid is showing and the
+    /// view has reported its geometry.
+    var isEmojiGridNavigable: Bool {
+        (isEmojiGridOpen || isEmojiResultSet) && emojiGridColumns > 1
+    }
+
+    /// Whether the actions list is the thing the arrow keys are walking.
+    private var isActionsMode: Bool {
+        if case .actions = mode { return true }
+        return false
     }
 
     /// A row by its id, from the catalog first and from what is on screen
@@ -2497,10 +2808,7 @@ final class CommandBarService: ObservableObject {
     /// opens on that removal instead of the bar closing on nothing.
     private func openUninstaller(for url: URL) {
         hide()
-        let uninstaller = AppUninstaller.shared
-        guard uninstaller.select(appURL: url) || uninstaller.isRemoving else { return }
-        SettingsRouter.shared.page = .uninstaller
-        appDelegate()?.openSettingsWindow()
+        appDelegate()?.openUninstaller(for: url)
     }
 
     /// Return (or the Remove button) from the review checklist while it is
@@ -2510,7 +2818,7 @@ final class CommandBarService: ObservableObject {
     /// itself with `.confirm`.
     private func confirmUninstallReview(entryID: String) {
         let uninstaller = AppUninstaller.shared
-        guard uninstaller.phase == .results, !uninstaller.isRemoving else { return }
+        guard uninstaller.canRemoveSelected else { return }
         if let confirmation = uninstaller.homebrewRemovalConfirmation {
             pendingHomebrewRemoval = confirmation
             mode = .uninstallHomebrewConfirm(entryID: entryID)
@@ -2646,9 +2954,16 @@ final class CommandBarService: ObservableObject {
         // never reaches the local monitor. It quits Vorssaint instead of
         // landing on the card (issue #1193). When Accessibility cannot
         // create the tap, the monitor below still records as before.
-        ShortcutRecordingTap.begin { [weak self] keyCode, modifiers, _ in
+        // With the tap, the held-key drain lives there; without it, the
+        // panel's monitors own the drain through `fallbackRouter`.
+        recordingTapAvailable = ShortcutRecordingTap.begin { [weak self] keyCode, modifiers, _ in
             self?.handleCaptureKey(keyCode: keyCode, modifiers: modifiers)
         }
+        // With the tap the held-key drain lives there; without it the panel's
+        // monitors keep the captured key's repeats and release paired. A tap
+        // switch is the only reset: monitor-side debts are dead the moment the
+        // tap owns the drain.
+        if recordingTapAvailable { fallbackRouter.reset() }
         mode = .capturingShortcut(entryID: entry.id)
         aliasWarning = nil
         refreshPanelLayout()
@@ -2658,7 +2973,6 @@ final class CommandBarService: ObservableObject {
         ShortcutRecordingTap.end()
         ShortcutCapture.end()
     }
-
     /// One press while the capture card is up. Shared by the recording tap
     /// and the local monitor fallback.
     private func handleCaptureKey(keyCode: Int64, modifiers: GlobalShortcutModifiers) {
@@ -2701,6 +3015,11 @@ final class CommandBarService: ObservableObject {
     @Published private(set) var actionIndex = 0
     /// Set when the name being typed already belongs to another row.
     @Published private(set) var aliasWarning: String?
+    /// Whether the recording tap could exist. When it could not (no
+    /// Accessibility), the panel's monitors own the captured key's held-key
+    /// drain through `fallbackRouter`.
+    private var recordingTapAvailable = true
+    private var fallbackRouter = CommandBarRowShortcuts.FallbackKeyRouter()
 
     func moveActionSelection(_ delta: Int) {
         let count = actionRows.count
@@ -3125,6 +3444,7 @@ final class CommandBarService: ObservableObject {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let apps = SpotlightNames.enriching(InstalledApps.installedApplications(
                 includeSystemApplications: true,
+                includeBundledApplications: true,
                 spotlightPaths: Self.spotlightApplicationPaths()))
             // The uninstall browse offers only what the uninstaller will
             // take, and its check reads the disk for every app.
@@ -3134,14 +3454,20 @@ final class CommandBarService: ObservableObject {
                 guard let self else { return }
                 self.appsLoading = false
                 guard AppFeature.commandBar.isAvailable else { return }
+                // Each open rescans the disk, and the answer is nearly always
+                // the list the bar is already showing. Rebuilding and ranking
+                // it again lands half a second in, mid-typing, for nothing.
+                let unchanged = apps == self.cachedApps
+                    && uninstallable == self.uninstallableAppIDs
                 self.cachedApps = apps
                 self.uninstallableAppIDs = uninstallable
-                self.rebuildRunningEntries()
+                if !unchanged { self.rebuildRunningEntries() }
                 if let key = self.pendingAppShortcut.take(in: self.rowShortcuts,
                                                           isAvailable: AppFeature.commandBar.isAvailable) {
                     self.runRow(withStableKey: key, refreshAppsIfMissing: false)
                 }
-                guard self.presentationLifecycle.acceptsSharedCacheCompletion(
+                guard !unchanged,
+                      self.presentationLifecycle.acceptsSharedCacheCompletion(
                     startedBy: id, currentID: self.presentationID,
                     isVisible: self.isVisible) else { return }
                 self.refreshResults()
@@ -3268,14 +3594,14 @@ final class CommandBarService: ObservableObject {
     /// nothing is ever read from anyone's screen in the background.
     private func loadSelection(for id: UUID) {
         if !selectedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            applySelection(selectedText, for: id)
+            applySelection(selectedText, exact: selectedExactText, typesOver: selectedTextTypesOver, for: id)
             return
         }
         guard !selectionLoading else { return }
         selectionLoading = true
         let target = pasteTargetApp
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let text = CommandBarSelectionReader.readSelectedText(from: target)
+            let (text, exact, typesOver) = CommandBarSelectionReader.readSelection(from: target)
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.selectionLoading = false
@@ -3288,12 +3614,13 @@ final class CommandBarService: ObservableObject {
                     }
                     return
                 }
-                self.applySelection(text, for: id)
+                self.applySelection(text, exact: exact, typesOver: typesOver, for: id)
             }
         }
     }
 
-    private func applySelection(_ text: String, for id: UUID) {
+    private func applySelection(_ text: String, exact: String? = nil, typesOver: Bool = true,
+                                for id: UUID) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty,
            !selectedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -3301,10 +3628,13 @@ final class CommandBarService: ObservableObject {
         }
         let bar = FeatureStrings.commandBar(L10n.shared.language)
         self.selectedText = text
+        self.selectedExactText = exact ?? text
+        self.selectedTextTypesOver = typesOver
         // Quick AI still attaches the selection when this source is
         // switched off; the rows themselves honour the switch.
         self.selectionEntries = self.isEnabled(.selection)
-            ? CommandBarCatalog.selectionEntries(text, bar: bar) {
+            ? CommandBarCatalog.selectionEntries(text, exactly: self.selectedExactText,
+                                                 typesOver: self.selectedTextTypesOver, bar: bar) {
                 [weak self] selected in
                 // The bar stays open: the point is to convert, add up
                 // or look the selection up without retyping it.
@@ -3322,13 +3652,13 @@ final class CommandBarService: ObservableObject {
     private func retrySelection(for id: UUID) {
         let target = pasteTargetApp
         DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.12) { [weak self] in
-            let text = CommandBarSelectionReader.readSelectedText(from: target)
+            let (text, exact, typesOver) = CommandBarSelectionReader.readSelection(from: target)
             DispatchQueue.main.async {
                 guard let self,
                       self.presentationLifecycle.acceptsHomeUpdates(id, isVisible: self.isVisible),
                       self.selectedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                       !text.isEmpty else { return }
-                self.applySelection(text, for: id)
+                self.applySelection(text, exact: exact, typesOver: typesOver, for: id)
             }
         }
     }
@@ -3477,8 +3807,7 @@ final class CommandBarService: ObservableObject {
                 if self.presentationLifecycle.acceptsSharedCacheCompletion(
                     startedBy: id, currentID: self.presentationID,
                     isVisible: self.isVisible) {
-                    self.rebuildCatalog()
-                    self.refreshResults()
+                    self.scheduleAnswerRefresh(for: id)
                 }
             }
         }
@@ -3508,8 +3837,7 @@ final class CommandBarService: ObservableObject {
                 if self.presentationLifecycle.acceptsSharedCacheCompletion(
                     startedBy: id, currentID: self.presentationID,
                     isVisible: self.isVisible) {
-                    self.rebuildCatalog()
-                    self.refreshResults()
+                    self.scheduleAnswerRefresh(for: id)
                 }
             }
         }
@@ -3527,8 +3855,7 @@ final class CommandBarService: ObservableObject {
                 if self.presentationLifecycle.acceptsSharedCacheCompletion(
                     startedBy: id, currentID: self.presentationID,
                     isVisible: self.isVisible) {
-                    self.rebuildCatalog()
-                    self.refreshResults()
+                    self.scheduleAnswerRefresh(for: id)
                 }
             }
         }
@@ -3546,8 +3873,7 @@ final class CommandBarService: ObservableObject {
                 if self.presentationLifecycle.acceptsSharedCacheCompletion(
                     startedBy: id, currentID: self.presentationID,
                     isVisible: self.isVisible) {
-                    self.rebuildCatalog()
-                    self.refreshResults()
+                    self.scheduleAnswerRefresh(for: id)
                 }
             }
         }
@@ -3671,6 +3997,24 @@ final class CommandBarService: ObservableObject {
             // speaks, so composition always wins.
             if self.fieldIsComposing(in: panel) { return event }
 
+            // Without the recording tap the monitors keep a captured key's
+            // repeats and release with the recording after it ends. A fresh
+            // press is never swallowed for a release the monitor did not see.
+            // The tap-based drain does the same inside the tap.
+            if !self.recordingTapAvailable {
+                var capturing = false
+                if case .capturingShortcut = self.mode { capturing = true }
+                switch self.fallbackRouter.routeDown(
+                    keyCode: Int64(event.keyCode),
+                    captureIsActive: capturing,
+                    isRepeat: event.isARepeat) {
+                case .swallow:
+                    return nil
+                case .record:
+                    break
+                }
+            }
+
             // Listening for a combination: every key belongs to the person,
             // except the two that mean "never mind" and "take it off". The
             // recording tap is the primary path; this is the fallback when
@@ -3771,19 +4115,34 @@ final class CommandBarService: ObservableObject {
                 self.runSelected()
                 return nil
             case kVK_UpArrow:
-                if case .actions = self.mode { self.moveActionSelection(-1) } else { self.moveSelection(-1) }
+                // Keep the existing selection behavior even while a shortcut
+                // modifier is still held.
+                self.stepSelection(-1)
                 return nil
             case kVK_DownArrow:
-                if case .actions = self.mode {
-                    self.moveActionSelection(1)
-                } else if !self.peekHome() {
-                    self.moveSelection(1)
-                }
+                self.stepSelection(1)
                 return nil
             case kVK_LeftArrow:
-                // Handed back untouched when the field has text in it.
+                // Bare arrows walk tiles. Modified arrows keep their field
+                // meaning when text is present; with an empty field they also
+                // walk the grid, including while its shortcut modifiers remain held.
+                if CommandBarEmojiGridNavigation.consumesHorizontalArrow(
+                    gridIsNavigable: self.isEmojiGridNavigable,
+                    modifiersPresent: !navigationModifiers.isEmpty,
+                    queryIsEmpty: self.query.isEmpty) {
+                    self.moveSelectionInGrid(-1, 0, columns: self.emojiGridColumns)
+                    return nil
+                }
+                // Handed back untouched when there is no grid to walk.
                 return self.moveCategory(-1) ? nil : event
             case kVK_RightArrow:
+                if CommandBarEmojiGridNavigation.consumesHorizontalArrow(
+                    gridIsNavigable: self.isEmojiGridNavigable,
+                    modifiersPresent: !navigationModifiers.isEmpty,
+                    queryIsEmpty: self.query.isEmpty) {
+                    self.moveSelectionInGrid(1, 0, columns: self.emojiGridColumns)
+                    return nil
+                }
                 return self.moveCategory(1) ? nil : event
             case kVK_Tab:
                 let shift = event.modifierFlags.contains(.shift)
@@ -3811,15 +4170,12 @@ final class CommandBarService: ObservableObject {
                     // follow the keys the person sees.
                     switch key {
                     case "n":
-                        // Same ↓ in the footer's own hint.
-                        if case .actions = self.mode {
-                            self.moveActionSelection(1)
-                        } else if !self.peekHome() {
-                            self.moveSelection(1)
-                        }
+                        // Same ↓ in the footer's own hint, including the
+                        // grid's whole-row step.
+                        self.stepSelection(1)
                         return nil
                     case "p":
-                        if case .actions = self.mode { self.moveActionSelection(-1) } else { self.moveSelection(-1) }
+                        self.stepSelection(-1)
                         return nil
                     default:
                         break
@@ -3840,6 +4196,17 @@ final class CommandBarService: ObservableObject {
                 }
                 return event
             }
+        }
+        // The fallback drain's debts live in these monitors: a captured
+        // key's release ends its hold. With the tap the drain is the tap's
+        // own; the monitors then only watch, and this stays a no-op.
+        keyUpMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyUp) { [weak self, weak panel] event in
+            guard let self, let panel, event.window === panel else { return event }
+            if !self.recordingTapAvailable,
+               self.fallbackRouter.swallowsUp(Int64(event.keyCode)) {
+                return nil
+            }
+            return event
         }
         flagsMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
             guard let self else { return event }
@@ -3883,6 +4250,10 @@ final class CommandBarService: ObservableObject {
             NSEvent.removeMonitor(keyMonitor)
             self.keyMonitor = nil
         }
+        if let keyUpMonitor {
+            NSEvent.removeMonitor(keyUpMonitor)
+            self.keyUpMonitor = nil
+        }
         if let localClickMonitor {
             NSEvent.removeMonitor(localClickMonitor)
             self.localClickMonitor = nil
@@ -3915,15 +4286,15 @@ final class CommandBarService: ObservableObject {
 
     private static func digitIndex(for keyCode: UInt16) -> Int? {
         switch Int(keyCode) {
-        case kVK_ANSI_1: return 0
-        case kVK_ANSI_2: return 1
-        case kVK_ANSI_3: return 2
-        case kVK_ANSI_4: return 3
-        case kVK_ANSI_5: return 4
-        case kVK_ANSI_6: return 5
-        case kVK_ANSI_7: return 6
-        case kVK_ANSI_8: return 7
-        case kVK_ANSI_9: return 8
+        case kVK_ANSI_1, kVK_ANSI_Keypad1: return 0
+        case kVK_ANSI_2, kVK_ANSI_Keypad2: return 1
+        case kVK_ANSI_3, kVK_ANSI_Keypad3: return 2
+        case kVK_ANSI_4, kVK_ANSI_Keypad4: return 3
+        case kVK_ANSI_5, kVK_ANSI_Keypad5: return 4
+        case kVK_ANSI_6, kVK_ANSI_Keypad6: return 5
+        case kVK_ANSI_7, kVK_ANSI_Keypad7: return 6
+        case kVK_ANSI_8, kVK_ANSI_Keypad8: return 7
+        case kVK_ANSI_9, kVK_ANSI_Keypad9: return 8
         default: return nil
         }
     }
