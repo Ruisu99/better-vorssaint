@@ -17,31 +17,48 @@ import Foundation
 /// dictates back-to-back phrases will feel it far more than with Apple's
 /// on-device engine.
 enum DictationParakeetRunner {
-    private static let pythonLauncher = "/usr/bin/env"
+    /// A GUI app gets no shell PATH, so `python3` alone only ever found the
+    /// system one, never the Homebrew Python a `pip install` usually lands
+    /// in. The interpreters are named instead, Homebrew first. The bare
+    /// `/usr/bin/python3` stub is left out: without the Command Line Tools it
+    /// opens an install prompt instead of answering.
+    private static let pythonCandidates = [
+        "/opt/homebrew/bin/python3",
+        "/usr/local/bin/python3",
+        "/Library/Developer/CommandLineTools/usr/bin/python3",
+        "/Applications/Xcode.app/Contents/Developer/usr/bin/python3",
+    ]
     private static let availabilityQueue = DispatchQueue(
         label: "com.vorssaint.utils.dictation-parakeet-probe")
-    private static var cachedAvailability: Bool?
+    private static var cachedPython: String??
 
     /// Cached after the first check: importing a package is cheap but not
     /// free, and Settings may re-read this every time the page appears.
     static func isAvailable() -> Bool {
+        pythonPath() != nil
+    }
+
+    /// The first interpreter that can import `parakeet_mlx`, or nil.
+    static func pythonPath() -> String? {
         availabilityQueue.sync {
-            if let cachedAvailability { return cachedAvailability }
-            let result = Shell.run(pythonLauncher, ["python3", "-c", DictationSupport.parakeetAvailabilityProbe])
-            let available = result.status == 0
-            cachedAvailability = available
-            return available
+            if let cachedPython { return cachedPython }
+            let found = pythonCandidates.first { path in
+                FileManager.default.isExecutableFile(atPath: path)
+                    && Shell.run(path, ["-c", DictationSupport.parakeetAvailabilityProbe]).status == 0
+            }
+            cachedPython = .some(found)
+            return found
         }
     }
 
     /// Forces the next `isAvailable()` to probe again, for Settings' "check
     /// again" action after the person runs the pip install.
     static func invalidateAvailabilityCache() {
-        availabilityQueue.sync { cachedAvailability = nil }
+        availabilityQueue.sync { cachedPython = nil }
     }
 
     static func transcribe(wavURL: URL) async -> Result<String, DictationSupport.TranscriptionError> {
-        guard isAvailable() else { return .failure(.unavailable) }
+        guard let python = pythonPath() else { return .failure(.unavailable) }
         return await Task.detached(priority: .userInitiated) {
             let scriptURL = FileManager.default.temporaryDirectory
                 .appendingPathComponent("vorssaint-dictation-\(UUID().uuidString).py")
@@ -51,8 +68,8 @@ enum DictationParakeetRunner {
             }
             defer { try? FileManager.default.removeItem(at: scriptURL) }
 
-            let result = Shell.run(pythonLauncher,
-                                   ["python3", scriptURL.path, wavURL.path],
+            let result = Shell.run(python,
+                                   [scriptURL.path, wavURL.path],
                                    timeout: DictationSupport.parakeetProcessTimeout)
             guard result.status == 0 else { return .failure(.server(result.output)) }
             let text = DictationSupport.cleanedParakeetOutput(result.output)

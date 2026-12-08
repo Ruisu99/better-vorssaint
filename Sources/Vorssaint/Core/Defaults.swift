@@ -95,6 +95,9 @@ enum DefaultsKey {
     static let dictationHoldKey = "dictationHoldKey"       // DictationSupport.HoldKey raw value
     static let dictationEngine = "dictationEngine"         // DictationSupport.Engine raw value
     static let dictationOpenAIModel = "dictationOpenAIModel"
+    static let dictationLocalModel = "dictationLocalModel"         // DictationSupport.LocalWhisperModel raw value
+    static let dictationLocalLanguage = "dictationLocalLanguage"   // DictationSupport.LocalLanguage raw value
+    static let dictationAddToClipboardHistory = "dictationAddToClipboardHistory"
     // One list of bundle ids per mouse feature: apps it leaves alone (issue #358).
     static let smoothScrollExceptions = "smoothScrollExceptions"
     static let linearScrollExceptions = "linearScrollExceptions"
@@ -1353,6 +1356,9 @@ enum Defaults {
         DefaultsKey.dictationHoldKey: DictationSupport.HoldKey.defaultKey.rawValue,
         DefaultsKey.dictationEngine: DictationSupport.Engine.defaultEngine.rawValue,
         DefaultsKey.dictationOpenAIModel: DictationSupport.defaultOpenAIModel,
+        DefaultsKey.dictationLocalModel: DictationSupport.LocalWhisperModel.defaultModel.rawValue,
+        DefaultsKey.dictationLocalLanguage: DictationSupport.LocalLanguage.defaultLanguage.rawValue,
+        DefaultsKey.dictationAddToClipboardHistory: true,
         DefaultsKey.smoothScrollExceptions: [String](),
         DefaultsKey.linearScrollExceptions: [String](),
         DefaultsKey.scrollSpeedExceptions: [String](),

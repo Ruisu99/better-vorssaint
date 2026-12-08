@@ -1119,6 +1119,18 @@ final class ClipboardHistoryService: ObservableObject {
         return (scheme == "http" || scheme == "https") && url.host != nil
     }
 
+    /// Adds text this app produced itself, such as a dictation it typed in,
+    /// as if it had been copied in `sourceBundleID`. The pasteboard is left
+    /// alone, so nothing is pasted over and the menu bar preview keeps
+    /// showing what is really on the clipboard. Main thread only. False when
+    /// the history is not recording.
+    @discardableResult
+    func recordGeneratedText(_ text: String, sourceBundleID: String?) -> Bool {
+        guard isRunning else { return false }
+        promote(text, source: sourceBundleID, keepsSource: false)
+        return true
+    }
+
     private func promote(_ text: String, source: String?, keepsSource: Bool) {
         guard text.count <= ClipboardHistoryEditing.maxCharacters else { return }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)

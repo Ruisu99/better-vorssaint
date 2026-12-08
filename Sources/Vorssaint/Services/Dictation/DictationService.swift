@@ -10,9 +10,13 @@ import Foundation
 /// releasing it transcribes what was said and types the result in at the
 /// caret, the same way `TextSnippetService` types an expansion.
 ///
-/// Privacy: the Apple and Parakeet engines run entirely on this Mac. Only the
-/// OpenAI engine sends the recording anywhere, and only while it is the
-/// engine chosen in Settings.
+/// Privacy: the Apple, local Whisper and Parakeet engines run entirely on
+/// this Mac. Only the OpenAI engine sends the recording anywhere, and only
+/// while it is the engine chosen in Settings.
+///
+/// With the clipboard history recording, every transcript is also added to
+/// it (Settings can turn that off), so a dictation that landed in the wrong
+/// field, or in none, can still be pasted from the history.
 ///
 /// Requires Microphone access to record, and Accessibility to both watch the
 /// hold key (a session event tap) and type the result in.
@@ -285,12 +289,17 @@ final class DictationService: ObservableObject {
         let openAIKey = DictationSupport.effectiveOpenAIKey(
             ownKey: DictationStore.loadAPIKey(),
             quickAIKey: QuickAIStore.loadAPIKey())
+        let localModel = DictationSupport.LocalWhisperModel.sanitized(
+            UserDefaults.standard.string(forKey: DefaultsKey.dictationLocalModel))
+        let localLanguage = DictationSupport.LocalLanguage.sanitized(
+            UserDefaults.standard.string(forKey: DefaultsKey.dictationLocalLanguage))
 
         transcriptionTask?.cancel()
         transcriptionTask = Task { [weak self] in
             defer { try? FileManager.default.removeItem(at: url) }
             let result = await Self.runTranscription(engine: engine, wavURL: url, language: language,
-                                                      openAIModel: openAIModel, openAIKey: openAIKey)
+                                                      openAIModel: openAIModel, openAIKey: openAIKey,
+                                                      localModel: localModel, localLanguage: localLanguage)
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 self.isTranscribing = false
@@ -313,13 +322,18 @@ final class DictationService: ObservableObject {
                                          wavURL: URL,
                                          language: AppLanguage,
                                          openAIModel: String,
-                                         openAIKey: String)
+                                         openAIKey: String,
+                                         localModel: DictationSupport.LocalWhisperModel,
+                                         localLanguage: DictationSupport.LocalLanguage)
         async -> Result<String, DictationSupport.TranscriptionError> {
         switch engine {
         case .apple:
             return await DictationAppleRecognizer.transcribe(wavURL: wavURL, language: language)
         case .openAI:
             return await DictationOpenAIClient.transcribe(wavURL: wavURL, apiKey: openAIKey, model: openAIModel)
+        case .whisperLocal:
+            return await DictationWhisperRunner.transcribe(wavURL: wavURL, model: localModel,
+                                                           language: localLanguage)
         case .parakeet:
             return await DictationParakeetRunner.transcribe(wavURL: wavURL)
         }
@@ -327,12 +341,36 @@ final class DictationService: ObservableObject {
 
     private func insert(_ text: String) {
         let sanitized = DictationSupport.sanitizedTranscript(text)
-        guard !sanitized.isEmpty, Permissions.shared.accessibility else { return }
-        _ = TextSnippetService.postExpansion(deleteCount: 0,
-                                             typedTrigger: "",
-                                             text: sanitized,
-                                             trailingKeyCode: nil,
-                                             trailingFlags: [])
+        guard !sanitized.isEmpty else { return }
+        let frontApp = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        let pasted = TextSnippetSupport.requiresPaste(sanitized)
+        if Permissions.shared.accessibility {
+            _ = TextSnippetService.postExpansion(deleteCount: 0,
+                                                 typedTrigger: "",
+                                                 text: sanitized,
+                                                 trailingKeyCode: nil,
+                                                 trailingFlags: [])
+        }
+        // Multi-line text is pasted through a temporary clipboard write, and
+        // the history moves the restored clipboard back to the top once it
+        // returns. Recorded after that, the dictation stays the newest entry.
+        if pasted, Permissions.shared.accessibility {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+                self?.recordInHistory(sanitized, frontApp: frontApp)
+            }
+        } else {
+            recordInHistory(sanitized, frontApp: frontApp)
+        }
+    }
+
+    private func recordInHistory(_ text: String, frontApp: String?) {
+        let history = ClipboardHistoryService.shared
+        guard DictationSupport.recordsInHistory(
+            enabled: UserDefaults.standard.bool(forKey: DefaultsKey.dictationAddToClipboardHistory),
+            historyRunning: history.isRunning,
+            frontAppIgnored: ClipboardIgnoredApps.shared.ignores(frontApp),
+            transcript: text) else { return }
+        history.recordGeneratedText(text, sourceBundleID: frontApp)
     }
 
     private func message(for error: DictationSupport.TranscriptionError) -> String {
