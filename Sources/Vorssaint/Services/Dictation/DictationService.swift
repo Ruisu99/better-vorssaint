@@ -329,6 +329,7 @@ final class DictationService: ObservableObject {
         let sanitized = DictationSupport.sanitizedTranscript(text)
         guard !sanitized.isEmpty, Permissions.shared.accessibility else { return }
         _ = TextSnippetService.postExpansion(deleteCount: 0,
+                                             typedTrigger: "",
                                              text: sanitized,
                                              trailingKeyCode: nil,
                                              trailingFlags: [])
