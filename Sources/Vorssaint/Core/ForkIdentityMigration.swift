@@ -27,7 +27,10 @@ enum ForkIdentityMigration {
 
         // Fresh fork install: no onboarding flag yet. Copy from the old domain
         // so the OpenAI key path, feature toggles and history keep working.
-        let looksFresh = defaults.object(forKey: DefaultsKey.hasOnboarded) == nil
+        // Only what this app actually saved counts: `Defaults.register()` runs
+        // first, so `object(forKey:)` would answer every registered default.
+        let saved = Bundle.main.bundleIdentifier.flatMap { defaults.persistentDomain(forName: $0) } ?? [:]
+        let looksFresh = saved[DefaultsKey.hasOnboarded] == nil
         guard looksFresh else { return }
 
         for legacyID in AppInfo.legacyForkBundleIDs {
@@ -42,7 +45,7 @@ enum ForkIdentityMigration {
                 if key.hasPrefix("Apple") || key.hasPrefix("NS") || key.hasPrefix("com.apple.") {
                     continue
                 }
-                if defaults.object(forKey: key) == nil {
+                if saved[key] == nil {
                     defaults.set(value, forKey: key)
                 }
             }
