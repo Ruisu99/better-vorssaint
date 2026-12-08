@@ -786,6 +786,8 @@ def main():
           + "".join(declaration(clipboard, prefix).replace("from pasteboard: NSPasteboard)",
                                                            "from pasteboard: AppKit.NSPasteboard)")
                     for prefix in ["    private static func copiedFilePaths(", "    private static func copiedPNGImage(",
+                                   "    private static func pngImage(", "    private static func storedPNG(",
+                                   "    private static func downsampledPNG(",
                                    "    private static func webURLString(", "    private static func isWebURL("])
           + declaration(clipboard, "    @Published private(set) var entries:")
           + "".join(declaration(clipboard, prefix).replace("private ", "", 1) for prefix in [

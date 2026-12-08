@@ -3633,13 +3633,14 @@ final class CommandBarService: ObservableObject {
         // Quick AI still attaches the selection when this source is
         // switched off; the rows themselves honour the switch.
         self.selectionEntries = self.isEnabled(.selection)
-            ? CommandBarCatalog.selectionEntries(text, exactly: self.selectedExactText,
-                                                 typesOver: self.selectedTextTypesOver, bar: bar) {
-                [weak self] selected in
-                // The bar stays open: the point is to convert, add up
-                // or look the selection up without retyping it.
-                self?.query = selected
-            }
+            ? CommandBarCatalog.quickAISelectionEntries(bar: bar)
+                + CommandBarCatalog.selectionEntries(text, exactly: self.selectedExactText,
+                                                     typesOver: self.selectedTextTypesOver, bar: bar,
+                                                     useInSearch: { [weak self] selected in
+                    // The bar stays open: the point is to convert, add up
+                    // or look the selection up without retyping it.
+                    self?.query = selected
+                })
             : []
         self.selectionPreview = text.isEmpty ? "" : CommandBarText.preview(text)
         self.indexEntries()
