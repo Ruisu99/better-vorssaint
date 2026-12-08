@@ -85,13 +85,34 @@ quit_app() {
     /usr/bin/pkill -f "/Contents/MacOS/${proc}" >/dev/null 2>&1 || true
 }
 
+# A copy is a leftover of this fork when it carries the fork's own identity
+# or the BetterVorssaintFork marker. Official Vorssaint (com.vorssaint.utils
+# without the marker) is someone else's app and is never touched, the same
+# rule ForkIdentityMigration.shouldRetire applies at launch.
+is_fork_leftover() {
+    local plist="$1/Contents/Info.plist"
+    [[ -f "$plist" ]] || return 1
+    local id marker
+    id="$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$plist" 2>/dev/null || true)"
+    marker="$(/usr/libexec/PlistBuddy -c "Print :BetterVorssaintFork" "$plist" 2>/dev/null || true)"
+    [[ "$marker" == "true" ]] && return 0
+    case "$id" in
+        com.ruisu99.bettervorssaint.dev|com.vorssaint.utils.dev) return 0 ;;
+    esac
+    return 1
+}
+
 echo "▸ Stopping older installs…"
 quit_app "Better Vorssaint" "BetterVorssaint"
 quit_app "Better Vorssaint (Developer)" "BetterVorssaintDeveloper"
-quit_app "Vorssaint" "Vorssaint"
-quit_app "Vorssaint (Developer)" "VorssaintDeveloper"
+if is_fork_leftover "/Applications/Vorssaint.app"; then
+    quit_app "Vorssaint" "Vorssaint"
+fi
+if is_fork_leftover "/Applications/Vorssaint (Developer).app"; then
+    quit_app "Vorssaint (Developer)" "VorssaintDeveloper"
+fi
 
-# Other leftover Vorssaint.app copies from earlier fork installs still go.
+# Other leftover copies from earlier fork installs still go.
 # Better Vorssaint itself is replaced in place: deleting the bundle first
 # gives macOS a new inode and, with ad-hoc signing, a new code hash, which
 # drops Accessibility and Screen Recording grants. Overwriting the same
@@ -103,7 +124,7 @@ for leftover in \
     "/Applications/Vorssaint (Developer).app" \
     "/Applications/Vorssaint Utils.app"
 do
-    if [[ -d "$leftover" ]]; then
+    if [[ -d "$leftover" ]] && is_fork_leftover "$leftover"; then
         echo "  removing leftover $(basename "$leftover")"
         /bin/rm -rf "$leftover"
     fi
@@ -121,8 +142,6 @@ fi
 
 # Official GitHub releases would overwrite this fork. Keep that check off.
 /usr/bin/defaults write "$BUNDLE_ID" autoCheckUpdates -bool false
-# Also clear the flag on the old id in case prefs migration reads it later.
-/usr/bin/defaults write "com.vorssaint.utils" autoCheckUpdates -bool false 2>/dev/null || true
 
 # Refresh Launch Services so Spotlight and the Dock show Better Vorssaint, not
 # a stale Vorssaint entry pointing at a deleted path.
