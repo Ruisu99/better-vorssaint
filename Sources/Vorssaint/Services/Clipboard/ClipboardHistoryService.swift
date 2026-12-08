@@ -1127,11 +1127,14 @@ final class ClipboardHistoryService: ObservableObject {
     @discardableResult
     func recordGeneratedText(_ text: String, sourceBundleID: String?) -> Bool {
         guard isRunning else { return false }
-        promote(text, source: sourceBundleID, keepsSource: false)
+        promote(text, source: sourceBundleID, keepsSource: false, isCopy: false)
         return true
     }
 
-    private func promote(_ text: String, source: String?, keepsSource: Bool) {
+    /// `isCopy` is false for text this app added itself: such an entry is not
+    /// what the pasteboard holds, so it neither becomes the menu bar preview
+    /// nor announces a copy.
+    private func promote(_ text: String, source: String?, keepsSource: Bool, isCopy: Bool = true) {
         guard text.count <= ClipboardHistoryEditing.maxCharacters else { return }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
@@ -1148,9 +1151,10 @@ final class ClipboardHistoryService: ObservableObject {
                                                  copiedAt: Date(),
                                                  pinnedAt: existing.pinnedAt,
                                                  note: existing.note),
-                           source: keepsSource ? existing.sourceBundleID : source)
+                           source: keepsSource ? existing.sourceBundleID : source,
+                           isCopy: isCopy)
         } else {
-            insertPromoted(ClipboardHistoryEntry(text: text), source: source)
+            insertPromoted(ClipboardHistoryEntry(text: text), source: source, isCopy: isCopy)
         }
         normalizeEntryOrder()
         trimToLimit()
@@ -1183,13 +1187,19 @@ final class ClipboardHistoryService: ObservableObject {
     }
 
     /// A copy taken again takes the app it came from this time.
-    private func insertPromoted(_ entry: ClipboardHistoryEntry, source: String?) {
+    private func insertPromoted(_ entry: ClipboardHistoryEntry, source: String?, isCopy: Bool = true) {
         var entry = entry
         entry.sourceBundleID = source
         if entry.isPinned {
             entries.insert(entry, at: 0)
         } else {
             entries.insert(entry, at: firstRecentIndex)
+        }
+        guard isCopy else {
+            // Same text as the clipboard's own entry: that entry was just
+            // replaced under the same id, so the preview follows the new copy.
+            if latestPasteboardEntry?.id == entry.id { latestPasteboardEntry = entry }
+            return
         }
         latestPasteboardEntry = entry
         capturedEntry.send(entry)
