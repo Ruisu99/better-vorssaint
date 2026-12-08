@@ -122,7 +122,7 @@ final class DictationModelDownloader: NSObject, ObservableObject, URLSessionDown
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        guard let error else { return }
+        guard error != nil else { return }
         DispatchQueue.main.async { [weak self] in
             guard let self, task === self.task, !self.cancelled, let model = self.model else { return }
             self.task = nil
