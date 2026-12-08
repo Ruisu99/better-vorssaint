@@ -53,7 +53,8 @@ enum ClipboardCaptureRestoreTests {
         func promoteFiles(_ paths: [String], source: String?, keepsSource: Bool) {
             capturedFilePaths = paths
         }
-        func promoteImage(_ image: (data: Data, width: Int, height: Int), source: String?, keepsSource: Bool) {
+        func promoteImage(_ image: (data: Data, width: Int, height: Int), title: String,
+                          source: String?, keepsSource: Bool) {
             capturedImageSizes.append(CGSize(width: image.width, height: image.height))
         }
     }

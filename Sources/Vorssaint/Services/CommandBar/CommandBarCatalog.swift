@@ -1641,6 +1641,32 @@ enum CommandBarCatalog {
 
     // MARK: - What is selected right now
 
+    /// Quick AI's rows for a selection (Improve writing, Research, ...),
+    /// ahead of the plain selection rows. Kept apart from `selectionEntries`
+    /// so that one stays the same as upstream's.
+    static func quickAISelectionEntries(bar: CommandBarFeatureStrings) -> [CommandBarEntry] {
+        guard AppFeature.quickAI.isAvailable else { return [] }
+        let ai = FeatureStrings.quickAI(L10n.shared.language)
+        let kind = bar.kindSelection
+        return QuickAISupport.SelectionAction.allCases.map { action -> CommandBarEntry in
+            let title: String
+            switch action {
+            case .improve: title = ai.selectionImprove
+            case .research: title = ai.selectionResearch
+            case .summarize: title = ai.selectionSummarize
+            case .translate: title = ai.selectionTranslate
+            }
+            return CommandBarEntry(
+                id: action.catalogID,
+                title: title,
+                subtitle: kind,
+                keywords: "\(ai.pageTitle) \(action.searchKeywords)",
+                icon: .symbol(action.symbolName),
+                keepsBarOpen: true,
+                run: { _ in CommandBarService.shared.runQuickAISelection(action) })
+        }
+    }
+
     /// Rows that act on the text the person had selected when the bar opened.
     /// This is the bar meeting them where they already are: the alternative is
     /// copying, opening something, pasting, fixing it and coming back.
@@ -1662,27 +1688,6 @@ enum CommandBarCatalog {
         let english = FeatureStrings.commandBar(.enUS)
         let kind = bar.kindSelection
         var entries: [CommandBarEntry] = []
-        let ai = FeatureStrings.quickAI(L10n.shared.language)
-
-        if AppFeature.quickAI.isAvailable {
-            for action in QuickAISupport.SelectionAction.allCases {
-                let title: String
-                switch action {
-                case .improve: title = ai.selectionImprove
-                case .research: title = ai.selectionResearch
-                case .summarize: title = ai.selectionSummarize
-                case .translate: title = ai.selectionTranslate
-                }
-                entries.append(CommandBarEntry(
-                    id: action.catalogID,
-                    title: title,
-                    subtitle: kind,
-                    keywords: "\(ai.pageTitle) \(action.searchKeywords)",
-                    icon: .symbol(action.symbolName),
-                    keepsBarOpen: true,
-                    run: { _ in CommandBarService.shared.runQuickAISelection(action) }))
-            }
-        }
 
         entries.append(CommandBarEntry(
             id: "selection.copy",

@@ -2418,7 +2418,7 @@ enum ClipboardPreviewContract {
                                                imageWidth: 1, imageHeight: 1, note: "Receipt")
         let notedFiles = ClipboardHistoryEntry(text: "", kind: .files, filePaths: ["/tmp/a.txt"], note: "Spec")
         service.setEntries([notedImage, notedFiles])
-        service.promoteImage((data: Data([1, 2, 3]), width: 1, height: 1), source: nil, keepsSource: true)
+        service.promoteImage((data: Data([1, 2, 3]), width: 1, height: 1), title: "", source: nil, keepsSource: true)
         service.promoteFiles(["/tmp/a.txt"], source: nil, keepsSource: true)
         suite.expect(service.entries.first { $0.id == notedImage.id }?.note == "Receipt",
                      "copying the same image again keeps its note")
