@@ -8,14 +8,29 @@ import Combine
 /// so changing a mode on one display updates the controls on all displays.
 final class ScreenCaptureSelectionOptions: ObservableObject {
     let availableTools: [ScreenCaptureTool]
+    let showsCaptureMenu: Bool
+    /// The selection was opened by the Copy text shortcut, so confirming
+    /// text reads OCR only. Switching to QR still reads the code.
+    let dedicatedTextCapture: Bool
+    let controlsInNotch: Bool
+    var hasFocusedControl = false
+    var onPresentationReady: (() -> Void)?
+    var onSelectionProgressChange: ((Bool) -> Void)?
+    var onCaptureControlsSurfaceChange: ((CGRect, CGFloat) -> Void)?
     let recorderAudio = RecorderSelectionAudioOptions()
     @Published private(set) var selectedTool: ScreenCaptureTool
+    @Published var offersRepeatLastRegion = false
     var onSelectionChange: (() -> Void)?
 
-    init(availableTools: [ScreenCaptureTool], selectedTool: ScreenCaptureTool) {
+    init(availableTools: [ScreenCaptureTool], selectedTool: ScreenCaptureTool,
+         showsCaptureMenu: Bool, controlsInNotch: Bool = false,
+         dedicatedTextCapture: Bool = false) {
         precondition(availableTools.contains(selectedTool))
         self.availableTools = availableTools
         self.selectedTool = selectedTool
+        self.showsCaptureMenu = showsCaptureMenu
+        self.controlsInNotch = controlsInNotch
+        self.dedicatedTextCapture = dedicatedTextCapture
     }
 
     func select(_ tool: ScreenCaptureTool) {
@@ -25,9 +40,8 @@ final class ScreenCaptureSelectionOptions: ObservableObject {
     }
 }
 
-/// One entry point for screenshot, recording, screen text and color. It owns
-/// each tool's own capture shortcut and one shared selection surface; the
-/// established feature services still own what happens after selection.
+/// One selection surface for every capture tool. Each tool has its own
+/// shortcut; the feature services own what happens after selection.
 final class ScreenCaptureService: ObservableObject {
     static let shared = ScreenCaptureService()
 
@@ -59,7 +73,7 @@ final class ScreenCaptureService: ObservableObject {
 
     private init() {
         for (tool, hotkey) in toolHotkeys {
-            hotkey.onPress = { [weak self] in self?.capture(initial: tool) }
+            hotkey.onPress = { [weak self] in self?.capture(initial: tool, fromShortcut: true) }
         }
     }
 
@@ -88,7 +102,8 @@ final class ScreenCaptureService: ObservableObject {
         for (tool, hotkey) in toolHotkeys {
             let keys = tool.dedicatedShortcut
             let enabled = availableTools.contains(tool) && defaults.bool(forKey: keys.enabledKey)
-            if !hotkey.sync(enabled: enabled, shortcut: keys.role.savedShortcut) {
+            if !hotkey.sync(enabled: enabled, shortcut: keys.role.savedShortcut,
+                            storageKey: keys.role.storageKey) {
                 failures.insert(tool)
             }
         }
@@ -103,21 +118,28 @@ final class ScreenCaptureService: ObservableObject {
     /// Opens the same chooser from every feature surface. A feature-specific
     /// button merely picks the initial mode; the person can switch before
     /// selecting anything.
-    func capture(initial preferred: ScreenCaptureTool? = nil) {
-        if AppFeature.screenRecorder.isAvailable,
-           ScreenRecorderService.shared.stopOrCancelActiveCapture() {
+    func capture(initial preferred: ScreenCaptureTool? = nil, fromShortcut: Bool = false) {
+        if preferred == .scrolling, ScreenshotService.shared.finishScrollingCaptureIfActive() { return }
+        let recorder = ScreenRecorderService.shared
+        if preferred == .recording, AppFeature.screenRecorder.isAvailable,
+           recorder.stopOrCancelActiveCapture() {
             return
         }
-        if countdown != nil {
-            cancelSelection()
-            return
+        guard !ScreenshotService.shared.hasActiveCapture, !cancelCountdownIfActive() else { return }
+        let duringRecording = recorder.hasActiveCapture
+        if duringRecording {
+            guard let preferred, preferred.opensDuringRecording(fromShortcut: fromShortcut) else { return }
         }
         guard selection == nil, !ScreenshotSelectionController.isSessionOnScreen else { return }
 
-        let tools = ScreenCaptureTool.available()
-        guard !tools.isEmpty else { return }
-        let selected = preferred.flatMap { tools.contains($0) ? $0 : nil }
-            ?? (tools.contains(.screenshot) ? .screenshot : tools[0])
+        let available = ScreenCaptureTool.available()
+        guard !available.isEmpty else { return }
+        let selected = preferred.flatMap { available.contains($0) ? $0 : nil }
+            ?? (available.contains(.screenshot) ? .screenshot : available[0])
+        if duringRecording, selected != preferred { return }
+        // The digit keys switch tools even with the menu hidden, so a
+        // selection that runs over a recording offers only its own tool.
+        let tools = duringRecording ? [selected] : available
 
         guard Permissions.shared.screenRecording else {
             // Color sampling itself needs no capture permission, so its
@@ -134,40 +156,58 @@ final class ScreenCaptureService: ObservableObject {
             return
         }
 
-        let delay = selected == .screenshot
+        let showsCaptureMenu = selected.showsCaptureMenu(fromShortcut: fromShortcut)
+        // Only the Copy text shortcut forces OCR. Every other text capture
+        // still honors Read QR codes, which is the combined mode.
+        let dedicatedTextCapture = fromShortcut && selected == .text
+        let delay = selected == .screenshot || selected == .scrolling
             ? ScreenshotSupport.sanitizedDelay(
                 UserDefaults.standard.integer(forKey: DefaultsKey.screenshotDelay))
             : 0
+        performAfterDelay(delay, tools: tools) { [weak self] in
+            self?.beginSelection(tools: tools, selected: selected,
+                                 showsCaptureMenu: showsCaptureMenu,
+                                 dedicatedTextCapture: dedicatedTextCapture)
+        }
+    }
+
+    /// The direct full-screen shortcut and the chooser share one countdown.
+    /// Pressing either while the other is waiting cancels the pending action.
+    func performAfterDelay(_ delay: Int, tools: [ScreenCaptureTool]? = nil, action: @escaping () -> Void) {
         guard delay > 0 else {
-            beginSelection(tools: tools, selected: selected)
+            action()
             return
         }
         countdownRemaining = delay
         countdownTools = tools
-        tickCountdown(tools: tools, selected: selected)
+        tickCountdown(action: action)
     }
 
-    private func tickCountdown(tools: [ScreenCaptureTool], selected: ScreenCaptureTool) {
+    private func tickCountdown(action: @escaping () -> Void) {
         guard countdownRemaining > 0 else {
             countdown = nil
             countdownTools = nil
-            beginSelection(tools: tools, selected: selected)
+            action()
             return
         }
         QuickToolHUD.showCountdown(countdownRemaining)
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.countdownRemaining -= 1
-            self.tickCountdown(tools: tools, selected: selected)
+            self.tickCountdown(action: action)
         }
         countdown = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: work)
     }
 
-    private func beginSelection(tools: [ScreenCaptureTool], selected: ScreenCaptureTool) {
+    private func beginSelection(tools: [ScreenCaptureTool], selected: ScreenCaptureTool,
+                               showsCaptureMenu: Bool, dedicatedTextCapture: Bool) {
         guard selection == nil, !ScreenshotSelectionController.isSessionOnScreen else { return }
         let options = ScreenCaptureSelectionOptions(availableTools: tools,
-                                                    selectedTool: selected)
+                                                    selectedTool: selected,
+                                                    showsCaptureMenu: showsCaptureMenu,
+                                                    controlsInNotch: NotchSupport.routesCaptureControls() && NotchService.shared.acceptsSystemFeedback,
+                                                    dedicatedTextCapture: dedicatedTextCapture)
         self.options = options
         startSelection(options: options)
     }
@@ -187,47 +227,62 @@ final class ScreenCaptureService: ObservableObject {
             includePointer: policy.includePointer,
             showLastRegion: defaults.bool(forKey: DefaultsKey.screenshotShowLastRegion),
             hideVorssaintWindows: policy.hideVorssaintWindows,
-            protectedWindowIDs: {
-                AppFeature.screenshot.isAvailable
-                    ? ScreenshotService.shared.protectedWindowIDsForCapture
-                    : []
+            protectedWindowIDs: { [weak options] in
+                var windows: Set<CGWindowID> = []
+                if AppFeature.screenshot.isAvailable {
+                    // The tool can still change while the selection is up, so it
+                    // is read here rather than captured. A session on its way out
+                    // leaves no tool, and keeps both kinds out.
+                    let tool = options?.selectedTool
+                    windows = ScreenshotService.shared.protectedWindowIDsForCapture(
+                        honoursVisibilityPreference: tool != nil && tool != .recording)
+                }
+                // The island follows its own preference even without the
+                // screenshot feature, and the capture controls it turns into
+                // never belong in the pixels.
+                if NotchSupport.isEnabled() { windows.formUnion(NotchService.shared.protectedWindowIDs) }
+                return windows
             },
             purpose: FeatureStrings.screenshot(L10n.shared.language).screenCaptureTitle,
             mode: policy.usesGeometry ? .geometry : .image,
             supportsScrollingCapture: options.availableTools.contains(.screenshot),
-            screenCaptureOptions: options,
-            onCapturePolicyChange: { [weak self, weak options] in
-                guard let self, let options else { return }
-                self.replaceSelection(options: options)
-            })
+            screenCaptureOptions: options)
+        if options.controlsInNotch {
+            connectCaptureControlsSurface(options, controller: controller)
+            options.onPresentationReady = { [weak self, weak options] in
+                guard let self, let options, self.options === options else { return }
+                NotchService.shared.presentCaptureControls(options) { [weak self] in self?.cancelSelection() }
+            }
+        }
         selection = controller
         controller.begin { [weak self, weak controller, weak options] outcome in
             guard let self, let controller, let options,
                   self.selection === controller else { return }
+            NotchService.shared.endCaptureControls()
+            options.onPresentationReady = nil
+            options.onCaptureControlsSurfaceChange = nil
             self.selection = nil
             self.options = nil
             self.route(outcome, selected: options.selectedTool,
+                       dedicatedTextCapture: options.dedicatedTextCapture,
                        recorderAudio: options.recorderAudio)
         }
     }
 
-    /// Rebuilds only when the newly selected tool needs different source
-    /// pixels or window policy. Tools with the same policy keep switching in
-    /// place, preserving the flicker-free chooser.
-    private func replaceSelection(options: ScreenCaptureSelectionOptions) {
-        guard let controller = selection, self.options === options else { return }
-        selection = nil
-        controller.cancel()
-        DispatchQueue.main.async { [weak self, weak options] in
-            guard let self, let options, self.selection == nil,
-                  self.options === options,
-                  options.selectedTool.feature.isAvailable else { return }
-            self.startSelection(options: options)
+    private func connectCaptureControlsSurface(_ options: ScreenCaptureSelectionOptions,
+                                               controller: ScreenshotSelectionController) {
+        options.onCaptureControlsSurfaceChange = { [weak self, weak options, weak controller] screenFrame, surfaceHeight in
+            guard let self, let options, let controller,
+                  self.options === options, self.selection === controller else { return }
+            controller.placeFullScreenControlBelowNotch(
+                screenFrame: screenFrame,
+                surfaceHeight: surfaceHeight)
         }
     }
 
     private func route(_ outcome: ScreenshotSelectionController.Outcome,
                        selected: ScreenCaptureTool,
+                       dedicatedTextCapture: Bool,
                        recorderAudio: RecorderSelectionAudioOptions) {
         guard ScreenshotSupport.captureRouteIsAuthorized(selected: selected) else { return }
         switch outcome {
@@ -235,9 +290,15 @@ final class ScreenCaptureService: ObservableObject {
             switch selected {
             case .screenshot:
                 ScreenshotService.shared.receiveUnifiedCapture(capture)
+            case .qr:
+                ScreenTextService.shared.receiveQRCapture(capture)
             case .text:
-                ScreenTextService.shared.receiveUnifiedCapture(capture)
-            case .recording, .color:
+                if selected.textCaptureRead(dedicatedTextShortcut: dedicatedTextCapture) == .text {
+                    ScreenTextService.shared.receiveDedicatedTextCapture(capture)
+                } else {
+                    ScreenTextService.shared.receiveUnifiedCapture(capture)
+                }
+            case .recording, .color, .scrolling:
                 showFailure(for: selected)
             }
         case .region(let region):
@@ -248,7 +309,7 @@ final class ScreenCaptureService: ObservableObject {
             ScreenRecorderService.shared.record(region,
                                                 audioOptions: recorderAudio)
         case .scrollingRegion(let region):
-            guard selected == .screenshot else {
+            guard selected == .screenshot || selected == .scrolling else {
                 showFailure(for: selected)
                 return
             }
@@ -276,11 +337,21 @@ final class ScreenCaptureService: ObservableObject {
         }
     }
 
-    private func cancelSelection() {
-        countdown?.cancel()
+    @discardableResult
+    func cancelCountdownIfActive() -> Bool {
+        guard let work = countdown else { return false }
+        work.cancel()
         countdown = nil
         countdownTools = nil
         countdownRemaining = 0
+        return true
+    }
+
+    private func cancelSelection() {
+        NotchService.shared.endCaptureControls()
+        options?.onPresentationReady = nil
+        options?.onCaptureControlsSurfaceChange = nil
+        cancelCountdownIfActive()
         selection?.cancel()
         selection = nil
         options = nil

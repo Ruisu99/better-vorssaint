@@ -50,6 +50,19 @@ enum MouseSpacesGestureSupport {
         case appExpose
     }
 
+    /// The same drag read the way a trackpad reads a swipe: the desk follows
+    /// the hand, so going right brings the Space on the left. Only the two
+    /// Space directions swap, because dragging up already opens Mission
+    /// Control on both devices.
+    static func resolved(_ action: Action, followsDrag: Bool) -> Action {
+        guard followsDrag else { return action }
+        switch action {
+        case .spaceLeft: return .spaceRight
+        case .spaceRight: return .spaceLeft
+        case .missionControl, .appExpose: return action
+        }
+    }
+
     /// The axis a gesture settled on at its first firing. A press stays on it
     /// for the rest of its life, so a drag that wanders diagonally cannot
     /// switch Spaces and throw up Mission Control at the same time.
@@ -131,11 +144,10 @@ enum MouseSpacesGestureSupport {
         }
     }
 
-    /// Buttons the gesture can live on. The same extra buttons a shortcut can
-    /// use, minus the side wheel: a wheel direction is a tick, not a drag, so
-    /// there is nothing to hold and nothing to measure.
+    /// The middle button and the extra buttons can be held for a drag. Side
+    /// wheel directions are ticks, so there is nothing to hold or measure.
     static func canBind(_ input: Int64) -> Bool {
-        MouseButtonShortcutSupport.buttonRange.contains(input)
+        input == 2 || MouseButtonShortcutSupport.buttonRange.contains(input)
     }
 
     /// The bound button, or nil when the gesture is off, unavailable, has no

@@ -82,6 +82,8 @@ enum SuperKeyMappingFailure: Equatable, CaseIterable {
     case foreignMapping
     /// hidutil refused the read, the write, or the readback.
     case systemRefused
+    /// The keyboard event tap could not be created, so the key cannot add modifiers.
+    case keyboardTapRefused
 }
 
 /// The pure half of the super key: which keys are involved, how the mapping
@@ -128,6 +130,30 @@ enum SuperKeySupport {
     /// Virtual key code of the destination key, as it arrives in key events.
     static let triggerKeyCode: Int64 = 79
 
+    /// What the held-key watchdog does when its deadline fires.
+    enum HeldKeyWatchdogOutcome {
+        /// The key is still physically down: the hold is real, so watch again.
+        case reArm
+        /// The key is up (its release was missed) or the hold is already gone:
+        /// let the modifiers go.
+        case forget
+    }
+
+    /// Decides whether a hold that reached its deadline survives, from three
+    /// independent facts that must ALL be true to keep it:
+    ///   - `physicalKeyDown`: the real hardware key state (ground truth)
+    ///   - `stateThinksHeld`: what our state machine currently believes
+    ///   - `tapAlive`: whether the tap can still stamp the modifiers
+    /// Any disagreement means let go: a stale belief, a lost key-up, or a dead
+    /// tap each end the hold. A held F18 never autorepeats, so the deadline
+    /// alone cannot tell a steady hold from a lost release — only the physical
+    /// key state can.
+    static func heldKeyWatchdogOutcome(physicalKeyDown: Bool,
+                                       stateThinksHeld: Bool,
+                                       tapAlive: Bool) -> HeldKeyWatchdogOutcome {
+        (physicalKeyDown && stateThinksHeld && tapAlive) ? .reArm : .forget
+    }
+
     // MARK: - Key mapping table
 
     /// The table to write for the wanted state. A mapping the user set up
@@ -161,6 +187,44 @@ enum SuperKeySupport {
         lhs.count == rhs.count && lhs.allSatisfy(rhs.contains)
     }
 
+    /// What a hidutil read of the key-mapping property means to the feature.
+    enum MappingRead: Equatable {
+        /// No keyboard is present yet: the report has no keyboard table at all.
+        /// Transient — there is nothing to read, write or refuse. Distinct from
+        /// a conflict so a Bluetooth keyboard that connects a few seconds after
+        /// launch recovers on its own instead of being refused forever.
+        case noKeyboard
+        /// Every matched keyboard carries the same external mappings.
+        case consistent([SuperKeyMapping])
+        /// Keyboards disagree: one or more carry different external mappings, so
+        /// copying a single table onto every keyboard would be wrong.
+        case foreignMapping
+        /// The command returned output, but no recognizable keyboard report.
+        case unreadable
+    }
+
+    static func reportsNoKeyboard(_ report: String) -> Bool {
+        let fields = report.split(whereSeparator: \.isWhitespace)
+        return fields.isEmpty || fields == ["RegistryID", "Key", "Value"]
+    }
+
+    /// Reads the report into a decision. The empty report means "no keyboard
+    /// yet", not "someone else mapped this key".
+    static func readMappings(_ report: String,
+                             property: String,
+                             ownedSource: SuperKeySource? = nil) -> MappingRead {
+        let tables = mappingTables(report, property: property).map { mappings in
+            mappings.filter { !isOwnedMapping($0, source: ownedSource) }
+        }
+        guard let first = tables.first else {
+            return reportsNoKeyboard(report) ? .noKeyboard : .unreadable
+        }
+        guard tables.dropFirst().allSatisfy({ mappingsMatch($0, first) }) else {
+            return .foreignMapping
+        }
+        return .consistent(first)
+    }
+
     /// Returns one safe table only when every matched keyboard has the same
     /// external mappings. A newly connected keyboard may differ solely by the
     /// entries this feature already owns; those are removed before comparison
@@ -169,12 +233,10 @@ enum SuperKeySupport {
     static func consistentMappings(_ report: String,
                                    property: String,
                                    ownedSource: SuperKeySource? = nil) -> [SuperKeyMapping]? {
-        let tables = mappingTables(report, property: property).map { mappings in
-            mappings.filter { !isOwnedMapping($0, source: ownedSource) }
-        }
-        guard let first = tables.first,
-              tables.dropFirst().allSatisfy({ mappingsMatch($0, first) }) else { return nil }
-        return first
+        guard case .consistent(let mappings) = readMappings(
+            report, property: property, ownedSource: ownedSource
+        ) else { return nil }
+        return mappings
     }
 
     static func mappingTables(_ report: String,
@@ -274,6 +336,17 @@ enum SuperKeySupport {
         }
     }
 
+    /// A missing UserKeyMapping is normal on a newly connected keyboard.
+    /// Preserve foreign Caps Lock rules and any table whose sources cannot be read.
+    static func hasNativeCapsLock(in mapping: Any?) -> Bool {
+        guard let mapping else { return true }
+        guard let entries = mapping as? [[String: Any]] else { return false }
+        return entries.allSatisfy { entry in
+            guard let source = entry["HIDKeyboardModifierMappingSrc"] as? NSNumber else { return false }
+            return source.uint64Value != SuperKeySource.capsLock.usage
+        }
+    }
+
     static func nextInputSourceID(currentID: String?, enabledIDs: [String]) -> String? {
         guard enabledIDs.count > 1 else { return nil }
         guard let currentID, let index = enabledIDs.firstIndex(of: currentID) else {
@@ -321,6 +394,24 @@ enum SuperKeySupport {
         private(set) var isAlone = false
         private var triggerDownTimestamp: UInt64?
         private var didRepeat = false
+        private var forwardedTriggerDown = false
+
+        /// When an app receives F18 before the mapping is armed, it also needs
+        /// the repeats and release from that press. A fresh down starts a new
+        /// press even if the old keyboard disconnected before sending its up.
+        mutating func shouldCapture(_ event: Event, enabled: Bool) -> Bool {
+            switch event {
+            case .triggerDown(let isRepeat, _, _):
+                if !enabled || !isRepeat { forwardedTriggerDown = !enabled }
+                return enabled && !forwardedTriggerDown
+            case .triggerUp:
+                let capture = enabled && !forwardedTriggerDown
+                forwardedTriggerDown = false
+                return capture
+            case .otherKey, .sourceKey, .otherModifier:
+                return enabled
+            }
+        }
 
         mutating func decide(_ event: Event) -> Decision {
             switch event {
@@ -366,8 +457,8 @@ enum SuperKeySupport {
             }
         }
 
-        /// Forgets the press in progress. Used when the tap goes away, so a key
-        /// held across a teardown cannot leave the state stuck down.
+        /// Forgets the Super Key hold. A forwarded F18 still belongs to its
+        /// recipient until release, even if the tap restarts in the meantime.
         mutating func reset() {
             isHeld = false
             isAlone = false

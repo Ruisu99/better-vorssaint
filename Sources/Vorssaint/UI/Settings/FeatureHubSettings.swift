@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 
+import AppKit
 import SwiftUI
 
-/// The Features hub. One switch per feature, grouped in plain language: off
-/// means the feature disappears from the whole app (Settings, panel, menu
-/// bar, shortcuts) and costs nothing; its configuration is kept for its
-/// return. The Permissions tab is the transparency portal: what each system
+/// The Features hub. Install or uninstall each feature, grouped in plain
+/// language: uninstalling removes it from the whole app (Settings, panel,
+/// menu bar, shortcuts) and stops its work; its configuration is kept for
+/// its return. The Permissions tab is the transparency portal: what each system
 /// permission does, which features use it right now, and a gentle nudge when
 /// one is granted with nothing using it.
 struct FeatureHubSettings: View {
@@ -14,9 +15,8 @@ struct FeatureHubSettings: View {
     @ObservedObject private var features = FeatureRuntime.shared
     @ObservedObject private var router = SettingsRouter.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @AppStorage(DefaultsKey.superKeySource) private var superKeySourceRaw =
-        SuperKeySource.capsLock.rawValue
     @State private var tab: Tab = .features
+    @State private var searchQuery = ""
     @State private var confirmingPreset: FeaturePreset?
     /// Tracks the feature-target request currently being revealed, so a
     /// delayed retry from an older request cannot act after a newer one has
@@ -26,81 +26,103 @@ struct FeatureHubSettings: View {
     /// on it, mirroring the section highlight `SettingsSectionFocusModifier`
     /// gives an ordinary page anchor.
     @State private var highlightedFeature: AppFeature?
+    @State private var expandedGroups = Set(FeatureGroup.allCases)
+    @State private var islandExtensionsExpanded = true
+    @State private var presetsExpanded = true
+    /// Installed switches never once turned on, read when the page appears
+    /// and after every install change rather than on every redraw.
+    @State private var neverUsed: [AppFeature] = []
+    /// The batch just uninstalled from that card, kept for its Undo.
+    @State private var recentlyUninstalled: [AppFeature] = []
+
+    /// Below this, the offer would be more to read than it saves.
+    private static let neverUsedMinimum = 3
 
     private enum Tab { case features, permissions }
 
     private var hub: FeatureHubStrings { FeatureStrings.hub(l10n.language) }
+    private var isSearching: Bool {
+        !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
 
     var body: some View {
         ScrollViewReader { proxy in
             content
-                .onAppear { revealPendingFeatureTarget(using: proxy) }
+                .onAppear {
+                    refreshNeverUsed()
+                    revealPendingFeatureTarget(using: proxy)
+                }
                 .onChange(of: router.requestID) { _, _ in revealPendingFeatureTarget(using: proxy) }
+                .onChange(of: features.revision) { _, _ in refreshNeverUsed() }
         }
     }
 
     private var content: some View {
-        Form {
-            Section {
-                Picker("", selection: $tab) {
-                    Text(hub.tabFeatures).tag(Tab.features)
-                    Text(hub.tabPermissions).tag(Tab.permissions)
+        // These few cards contain many variable-height rows. Measure them
+        // eagerly so scrolling cannot re-estimate distant cards and re-anchor
+        // the viewport in the lazy layout loop reported in #2311 and #2642.
+        ScrollView {
+            VStack(alignment: .leading, spacing: 20) {
+                // Keep the header's identity stable when the notice changes.
+                VStack(alignment: .leading, spacing: 20) {
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(hub.pageTitle).font(.title2.bold())
+                        Text(tab == .features ? hub.intro : hub.permissionsIntro)
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Picker(hub.pageTitle, selection: $tab) {
+                        Text(hub.tabFeatures).tag(Tab.features)
+                        Text(hub.tabPermissions).tag(Tab.permissions)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    if tab == .features { featureSearchField }
+                    // The restart notice comes first on either tab.
+                    if features.needsRestartToUnload {
+                        restartCard
+                    }
+                    if tab == .features && !isSearching {
+                        VStack(alignment: .leading, spacing: 20) {
+                            summaryCard
+                            neverUsedCard
+                        }
+                    }
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                Text(tab == .features ? hub.intro : hub.permissionsIntro)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background { FeatureHubScrollAnchor() }
+                if tab == .features && isSearching {
+                    searchResults
+                } else if tab == .features {
+                    dynamicIslandCard
+                    presetsCard
+                    ForEach(FeatureGroup.allCases.filter { $0 != .dynamicIsland }, id: \.self) { group in
+                        groupCard(group)
+                    }
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(hub.footerNote)
+                        Text(hub.energyHelp)
+                    }
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                if tab == .features {
-                    HStack(spacing: 8) {
-                        Text(String(format: hub.activeCountFormat,
-                                    features.availableCount, features.installableCount))
-                            .font(.caption)
-                            .foregroundStyle(.tertiary)
-                        Spacer(minLength: 8)
-                        Button(hub.installAllButton) {
-                            FeatureRuntime.shared.setAllAvailable(true)
-                        }
-                        .disabled(features.availableCount == features.installableCount)
-                        Button(hub.uninstallAllButton) {
-                            FeatureRuntime.shared.setAllAvailable(false)
-                        }
-                        .disabled(features.availableCount == 0)
+                    .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    SettingsCard {
+                        PermissionsPortalSections(hub: hub)
                     }
-                    .controlSize(.small)
                 }
             }
-            // The restart notice lives at the very top, never behind a
-            // scroll: uninstalling anything makes it impossible to miss.
-            if features.needsRestartToUnload {
-                Section {
-                    HStack(spacing: 10) {
-                        Image(systemName: "arrow.clockwise.circle.fill")
-                            .font(.system(size: 22))
-                            .foregroundStyle(Color.accentColor)
-                        Text(hub.restartNote)
-                            .font(.callout)
-                            .fixedSize(horizontal: false, vertical: true)
-                        Spacer(minLength: 10)
-                        Button(hub.restartButton) {
-                            FeatureRuntime.shared.relaunchApp()
-                        }
-                        .buttonStyle(.borderedProminent)
-                    }
-                    .padding(.vertical, 4)
-                    .listRowBackground(Color.accentColor.opacity(0.12))
-                }
-            }
-            if tab == .features {
-                presetsSection
-                featureSections
-            } else {
-                Section {
-                    PermissionsPortalSections(hub: hub)
-                }
-            }
+            .frame(maxWidth: 760)
+            .frame(maxWidth: .infinity)
+            .padding(22)
         }
-        .formStyle(.grouped)
+        // Include the scroll view's document height in this transaction;
+        // animating that height would constrain an immediate notice adjustment
+        // against the old bottom limit for the duration of the animation.
+        .animation(nil, value: features.needsRestartToUnload)
+        .animation(nil, value: neverUsed)
+        .animation(nil, value: recentlyUninstalled)
         .alert(confirmingPreset.map { presetName($0) } ?? "",
                isPresented: Binding(get: { confirmingPreset != nil },
                                     set: { if !$0 { confirmingPreset = nil } }),
@@ -125,13 +147,23 @@ struct FeatureHubSettings: View {
         guard let request = router.pendingFeatureTarget else { return }
         router.consumeFeatureTarget(id: request.id)
         revealID = request.id
+        searchQuery = ""
         if tab == .permissions { tab = .features }
+        if request.feature.group == .dynamicIsland {
+            if request.feature != .notch { islandExtensionsExpanded = true }
+        } else {
+            expandedGroups.insert(request.feature.group)
+        }
         DispatchQueue.main.async {
             guard self.revealID == request.id else { return }
-            reveal(request.feature, using: proxy)
+            proxy.scrollTo(request.feature.group, anchor: .top)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
                 guard self.revealID == request.id else { return }
                 reveal(request.feature, using: proxy)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                    guard self.revealID == request.id else { return }
+                    reveal(request.feature, using: proxy)
+                }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
                     guard self.revealID == request.id else { return }
                     clearHighlight()
@@ -162,28 +194,201 @@ struct FeatureHubSettings: View {
         }
     }
 
-    /// Three one-click starting points. Nobody arrives wanting 37 decisions;
-    /// a preset shapes the app in one move and everything else stays one
-    /// click away in the list below.
-    private var presetsSection: some View {
-        Section {
-            HStack(alignment: .top, spacing: 8) {
-                ForEach(FeaturePreset.allCases) { preset in
-                    PresetCard(preset: preset,
-                               name: presetName(preset),
-                               caption: presetDescription(preset),
-                               applyTitle: hub.presetApplyButton) {
-                        confirmingPreset = preset
-                    }
+    private var featureSearchField: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+            TextField(hub.searchPlaceholder, text: $searchQuery)
+                .textFieldStyle(.plain)
+                .onExitCommand { searchQuery = "" }
+            if !searchQuery.isEmpty {
+                Button { searchQuery = "" } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(l10n.s.urlCleanerClearButton)
+            }
+        }
+        .padding(7)
+        .background(.quaternary, in: RoundedRectangle(cornerRadius: 7))
+    }
+
+    @ViewBuilder
+    private var searchResults: some View {
+        let groups = [FeatureGroup.dynamicIsland] + FeatureGroup.allCases.filter { $0 != .dynamicIsland }
+        let matches = groups.compactMap { group -> (group: FeatureGroup, features: [AppFeature])? in
+            let title = groupTitle(group)
+            let features = AppFeature.features(in: group).filter { feature in
+                SettingsSearchSupport.matches(query: searchQuery, title: feature.hubTitle(l10n.s, hub: hub),
+                                              keywords: [feature.hubDescription(hub), title])
+            }
+            return features.isEmpty ? nil : (group, features)
+        }
+        if matches.isEmpty {
+            Text(FeatureStrings.clipboard(l10n.language).noResults)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, minHeight: 90)
+        } else {
+            ForEach(matches, id: \.group) { match in
+                SettingsCard {
+                    Text(groupTitle(match.group)).font(.headline)
+                    featureRows(match.features)
                 }
             }
-            .padding(.vertical, 2)
-        } header: {
-            Text(hub.presetsTitle)
-        } footer: {
-            Text(hub.presetsCaption)
-                .font(.caption)
-                .foregroundStyle(.secondary)
+        }
+    }
+
+    private func featureRows(_ members: [AppFeature]) -> some View {
+        VStack(spacing: 0) {
+            ForEach(members, id: \.self) { feature in
+                FeatureHubRow(feature: feature, hub: hub, isHighlighted: highlightedFeature == feature)
+                    .id(feature)
+                if feature != members.last {
+                    Divider().padding(.leading, 8)
+                }
+            }
+        }
+    }
+
+    private var restartCard: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "arrow.clockwise.circle.fill")
+                .font(.system(size: 24))
+                .foregroundStyle(Color.accentColor)
+            Text(hub.restartNote)
+                .font(.callout)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 12)
+            Button(hub.restartButton) {
+                FeatureRuntime.shared.relaunchApp()
+            }
+            .buttonStyle(.borderedProminent)
+        }
+        .padding(16)
+        .background(Color.accentColor.opacity(0.12),
+                    in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+    }
+
+    /// The tally as a bar, with the two bulk actions beside it.
+    private var summaryCard: some View {
+        SettingsCard {
+            HStack(spacing: 12) {
+                Text(String(format: hub.activeCountFormat,
+                            features.availableCount, features.installableCount))
+                    .font(.headline)
+                Spacer(minLength: 12)
+                Button(hub.installAllButton) {
+                    FeatureRuntime.shared.setAllAvailable(true)
+                }
+                .disabled(features.availableCount == features.installableCount)
+                Button(hub.uninstallAllButton) {
+                    FeatureRuntime.shared.setAllAvailable(false)
+                }
+                .disabled(features.availableCount == 0)
+            }
+            InstalledShareBar(installed: features.availableCount, total: features.installableCount)
+        }
+    }
+
+    /// Installed switches that were never once turned on, offered as one
+    /// batch. People come to this page to manage the app, so the offer waits
+    /// here instead of interrupting anywhere else. Keep ends it for these
+    /// features, and Undo puts back exactly what left.
+    @ViewBuilder
+    private var neverUsedCard: some View {
+        if !recentlyUninstalled.isEmpty {
+            SettingsCard {
+                HStack(spacing: 12) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 20))
+                        .foregroundStyle(.green)
+                        .accessibilityHidden(true)
+                    Text(hub.footerNote)
+                        .font(.callout)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 12)
+                    Button(l10n.s.menuUndo, action: undoNeverUsedUninstall)
+                }
+            }
+        } else if neverUsed.count >= Self.neverUsedMinimum {
+            SettingsCard(title: hub.neverUsedTitle) {
+                Text(String(format: hub.neverUsedMessageFormat,
+                            neverUsed.map { $0.hubTitle(l10n.s, hub: hub) }.joined(separator: ", ")))
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 8) {
+                    Spacer(minLength: 0)
+                    Button(hub.neverUsedKeep, action: keepNeverUsed)
+                    Button(hub.neverUsedUninstall, action: uninstallNeverUsed)
+                }
+            }
+        }
+    }
+
+    private func refreshNeverUsed() {
+        neverUsed = FeatureRuntime.shared.neverSwitchedOnFeatures()
+    }
+
+    private func uninstallNeverUsed() {
+        // Read again at the click: a switch turned on in the panel since the
+        // page appeared takes its feature out of the batch.
+        let stillUnused = Set(FeatureRuntime.shared.neverSwitchedOnFeatures())
+        let batch = neverUsed.filter(stillUnused.contains)
+        guard !batch.isEmpty else {
+            refreshNeverUsed()
+            return
+        }
+        recentlyUninstalled = batch
+        withAnimation(.easeOut(duration: 0.22)) {
+            FeatureRuntime.shared.setAvailable(batch, false)
+        }
+    }
+
+    /// Changing one's mind is also an answer to the offer, so the features
+    /// that come back are kept and never offered again. None of them was
+    /// ever on, and the reinstall leaves their switches off too.
+    private func undoNeverUsedUninstall() {
+        let batch = recentlyUninstalled
+        recentlyUninstalled = []
+        FeatureRuntime.shared.keep(batch)
+        withAnimation(.easeOut(duration: 0.22)) {
+            FeatureRuntime.shared.setAvailable(batch, true, enablingFirstInstalls: false)
+        }
+    }
+
+    private func keepNeverUsed() {
+        FeatureRuntime.shared.keep(neverUsed)
+        withAnimation(.easeOut(duration: 0.22)) {
+            refreshNeverUsed()
+        }
+    }
+
+    /// Three one-click starting points. Nobody arrives wanting 67 decisions;
+    /// a preset shapes the app in one move and everything else stays one
+    /// click away in the list below.
+    private var presetsCard: some View {
+        SettingsCard {
+            DisclosureGroup(hub.presetsTitle, isExpanded: $presetsExpanded) {
+                if presetsExpanded {
+                    HStack(alignment: .top, spacing: 10) {
+                        ForEach(FeaturePreset.allCases) { preset in
+                            PresetCard(preset: preset,
+                                       name: presetName(preset),
+                                       caption: presetDescription(preset),
+                                       applyTitle: hub.presetApplyButton) {
+                                confirmingPreset = preset
+                            }
+                        }
+                    }
+                    Text(hub.presetsCaption)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
         }
     }
 
@@ -203,35 +408,74 @@ struct FeatureHubSettings: View {
         }
     }
 
-    @ViewBuilder
-    private var featureSections: some View {
-        ForEach(FeatureGroup.allCases, id: \.self) { group in
-            Section {
-                ForEach(AppFeature.features(in: group), id: \.self) { feature in
-                    FeatureHubRow(
-                        feature: feature,
-                        hub: hub,
-                        symbolName: feature == .superKey
-                            ? SuperKeySource.sanitized(superKeySourceRaw).systemImage
-                            : feature.symbolName,
-                        isHighlighted: highlightedFeature == feature
-                    )
-                        .id(feature)
+    /// The island stays near the top, with its additions in a group the user
+    /// can close when they want a shorter catalog.
+    private var dynamicIslandCard: some View {
+        let members = AppFeature.features(in: .dynamicIsland)
+        let installed = members.filter(\.isAvailable).count
+        return SettingsCard {
+            groupHeader(.dynamicIsland, installed: installed, total: members.count)
+            FeatureHubRow(feature: .notch, hub: hub,
+                          isHighlighted: highlightedFeature == .notch)
+                .id(AppFeature.notch)
+            DisclosureGroup(
+                FeatureStrings.notch(l10n.language).modules,
+                isExpanded: $islandExtensionsExpanded
+            ) {
+                if islandExtensionsExpanded {
+                    featureRows(members.filter { $0 != .notch })
                 }
-                if group == .monitor,
-                   !FeatureVisibilitySupport.monitorFeatures.contains(where: \.isAvailable) {
-                    Text(hub.monitorAllOffNote)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            } header: {
-                Text(groupTitle(group))
             }
         }
-        Section {
-            Text(hub.footerNote)
-                .font(.caption)
+        .id(FeatureGroup.dynamicIsland)
+    }
+
+    /// Groups start open and are measured before scrolling begins.
+    /// Closing a group removes its feature rows until the user reopens it.
+    private func groupCard(_ group: FeatureGroup) -> some View {
+        let members = AppFeature.features(in: group)
+        let installed = members.filter(\.isAvailable).count
+        return SettingsCard {
+            DisclosureGroup(isExpanded: Binding(
+                get: { expandedGroups.contains(group) },
+                set: { expanded in
+                    if expanded { expandedGroups.insert(group) }
+                    else { expandedGroups.remove(group) }
+                }
+            )) {
+                if expandedGroups.contains(group) {
+                    featureRows(members)
+                    if group == .monitor,
+                       !FeatureVisibilitySupport.monitorFeatures.contains(where: \.isAvailable) {
+                        Text(hub.monitorAllOffNote)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            } label: {
+                groupHeader(group, installed: installed, total: members.count)
+            }
+        }
+        .id(group)
+    }
+
+    private func groupHeader(_ group: FeatureGroup, installed: Int, total: Int) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: group.symbolName)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(Color.accentColor)
+                .frame(width: 26, height: 26)
+                .background(Color.accentColor.opacity(0.12),
+                            in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            Text(groupTitle(group)).font(.headline)
+            Spacer(minLength: 12)
+            Text("\(installed)/\(total)")
+                .font(.caption.monospacedDigit())
                 .foregroundStyle(.secondary)
+            InstalledShareBar(installed: installed, total: total)
+                .controlSize(.small)
+                .frame(width: 64)
         }
     }
 
@@ -243,8 +487,169 @@ struct FeatureHubSettings: View {
         case .sound: return hub.groupSound
         case .energyDisplay: return hub.groupEnergyDisplay
         case .tools: return hub.groupTools
+        case .dynamicIsland: return FeatureStrings.notch(l10n.language).title
         case .monitor: return hub.groupMonitor
         }
+    }
+}
+
+/// A notice above the viewport can change height without moving the row the
+/// user is working on. SwiftUI's ID-based position only keeps an entire card
+/// visible; cards taller than the viewport need the exact pixel offset.
+private struct FeatureHubScrollAnchor: NSViewRepresentable {
+    func makeNSView(context: Context) -> AnchorView { AnchorView() }
+    func updateNSView(_ view: AnchorView, context: Context) { view.schedule() }
+    static func dismantleNSView(_ view: AnchorView, coordinator: ()) { view.stop() }
+
+    final class AnchorView: NSView {
+        private struct Geometry {
+            let prefixBottom: CGFloat
+            let documentSize: NSSize
+            let viewport: NSRect
+        }
+        private weak var scroll: NSScrollView?
+        private var observer: NSObjectProtocol?
+        private var documentObserver: NSObjectProtocol?
+        private var geometry: Geometry?
+        private var adjustment: DispatchWorkItem?
+        private var restoring = false
+
+        deinit {
+            adjustment?.cancel()
+            if let observer { NotificationCenter.default.removeObserver(observer) }
+            if let documentObserver { NotificationCenter.default.removeObserver(documentObserver) }
+        }
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+        override func viewDidMoveToSuperview() {
+            super.viewDidMoveToSuperview()
+            schedule()
+        }
+        override func setFrameSize(_ newSize: NSSize) {
+            super.setFrameSize(newSize)
+            schedule()
+        }
+
+        func schedule() {
+            guard adjustment == nil else { return }
+            let work = DispatchWorkItem { [weak self] in self?.restore() }
+            adjustment = work
+            DispatchQueue.main.async(execute: work)
+        }
+
+        private func readGeometry() -> Geometry? {
+            guard let scroll, let document = scroll.documentView else { return nil }
+            return Geometry(prefixBottom: convert(bounds, to: document).maxY,
+                            documentSize: document.frame.size,
+                            viewport: scroll.contentView.bounds)
+        }
+
+        private func scrolled() {
+            guard !restoring, let current = readGeometry() else { return }
+            if let previous = geometry,
+               previous.documentSize != current.documentSize
+                || previous.prefixBottom != current.prefixBottom {
+                // A shrinking document can clamp the clip before the notice
+                // view is resized. Keep the earlier snapshot until layout ends.
+                schedule()
+                return
+            }
+            geometry = current
+        }
+
+        private func restore() {
+            guard let enclosing = enclosingScrollView,
+                  let document = enclosing.documentView else { stop(); return }
+            if scroll !== enclosing {
+                if let observer { NotificationCenter.default.removeObserver(observer) }
+                if let documentObserver { NotificationCenter.default.removeObserver(documentObserver) }
+                scroll = enclosing
+                geometry = nil
+                enclosing.contentView.postsBoundsChangedNotifications = true
+                observer = NotificationCenter.default.addObserver(
+                    forName: NSView.boundsDidChangeNotification,
+                    object: enclosing.contentView, queue: .main
+                ) { [weak self] _ in self?.scrolled() }
+                document.postsFrameChangedNotifications = true
+                documentObserver = NotificationCenter.default.addObserver(
+                    forName: NSView.frameDidChangeNotification,
+                    object: document, queue: .main
+                ) { [weak self] _ in self?.schedule() }
+            }
+            var waitingForDocument = false
+            defer {
+                if !waitingForDocument { geometry = readGeometry() }
+                adjustment = nil
+            }
+            enclosing.layoutSubtreeIfNeeded()
+            guard let previous = geometry, let current = readGeometry(),
+                  previous.viewport.minY >= previous.prefixBottom,
+                  previous.viewport.size == current.viewport.size,
+                  previous.documentSize.width == current.documentSize.width else { return }
+            let clip = enclosing.contentView
+            let expected = clip.constrainBoundsRect(previous.viewport)
+            // Keep an intentional scroll or navigation performed after the
+            // snapshot, while accepting the document's automatic bottom clamp.
+            guard abs(current.viewport.minY - expected.minY) < 0.5,
+                  abs(current.viewport.minX - expected.minX) < 0.5 else { return }
+            let delta = current.prefixBottom - previous.prefixBottom
+            guard abs(delta) > 0.01 else { return }
+            var target = previous.viewport
+            target.origin.y += delta
+            let constrained = clip.constrainBoundsRect(target)
+            if delta > 0,
+               current.documentSize.height == previous.documentSize.height,
+               target.minY > constrained.minY + 0.5 {
+                // The prefix can resize before SwiftUI grows its document.
+                // Keep the snapshot until that frame change permits the new
+                // offset, instead of losing it against the old bottom limit.
+                waitingForDocument = true
+                return
+            }
+            restoring = true
+            clip.scroll(to: constrained.origin)
+            enclosing.reflectScrolledClipView(clip)
+            restoring = false
+        }
+
+        func stop() {
+            adjustment?.cancel()
+            adjustment = nil
+            if let observer { NotificationCenter.default.removeObserver(observer) }
+            observer = nil
+            if let documentObserver { NotificationCenter.default.removeObserver(documentObserver) }
+            documentObserver = nil
+            geometry = nil
+            scroll = nil
+        }
+    }
+}
+
+private extension FeatureGroup {
+    var symbolName: String {
+        switch self {
+        case .windowsDock: return "macwindow.on.rectangle"
+        case .mouseKeyboard: return "computermouse"
+        case .clipboardFiles: return "doc.on.clipboard"
+        case .sound: return "speaker.wave.2.fill"
+        case .energyDisplay: return "bolt.fill"
+        case .tools: return "wrench.and.screwdriver.fill"
+        case .dynamicIsland: return AppFeature.notch.symbolName
+        case .monitor: return "chart.line.uptrend.xyaxis"
+        }
+    }
+}
+
+/// The installed share as the system's own bar, the one picture of "how
+/// much of this is on" that needs no reading.
+private struct InstalledShareBar: View {
+    let installed: Int
+    let total: Int
+
+    var body: some View {
+        ProgressView(value: Double(min(installed, total)), total: Double(max(total, 1)))
+            .progressViewStyle(.linear)
+            .tint(Color.accentColor)
     }
 }
 
@@ -258,31 +663,29 @@ private struct PresetCard: View {
     let onApply: () -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
-                Image(systemName: preset.symbolName)
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(Color.accentColor)
-                Text(name)
-                    .font(.system(size: 12, weight: .semibold))
-                    .lineLimit(1)
-            }
+        VStack(alignment: .leading, spacing: 8) {
+            Image(systemName: preset.symbolName)
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(Color.accentColor)
+                .frame(width: 34, height: 34)
+                .background(Color.accentColor.opacity(0.12),
+                            in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            Text(name)
+                .font(.system(size: 13, weight: .semibold))
+                .lineLimit(1)
             Text(caption)
-                .font(.caption2)
+                .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
             Spacer(minLength: 0)
             Button(applyTitle, action: onApply)
-                .buttonStyle(.bordered)
                 .controlSize(.small)
         }
-        .padding(9)
-        .frame(maxWidth: .infinity, minHeight: 96, alignment: .topLeading)
-        .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(Color.secondary.opacity(0.08))
-        )
+        .padding(12)
+        .frame(maxWidth: .infinity, minHeight: 138, alignment: .topLeading)
+        .background(Color.primary.opacity(0.05),
+                    in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .accessibilityElement(children: .combine)
         .accessibilityLabel("\(name). \(caption)")
     }
@@ -290,16 +693,29 @@ private struct PresetCard: View {
 
 // MARK: - Feature row
 
+/// Icon, name and one line about the feature; small icons for the
+/// permissions it can use and what it keeps alive; and the install action.
+/// An installed feature with a page of its own opens it from the row.
 private struct FeatureHubRow: View {
     @ObservedObject private var l10n = L10n.shared
     @ObservedObject private var features = FeatureRuntime.shared
-    @State private var working = false
+    @State private var confirmingExtensions = false
+    @State private var hovering = false
+    @State private var showingMetadata = false
     let feature: AppFeature
     let hub: FeatureHubStrings
-    let symbolName: String
     var isHighlighted: Bool = false
 
     private var installed: Bool { feature.isAvailable }
+
+    private var opensSettings: Bool { installed && feature.hasNavigableSettingsDestination }
+
+    /// Extensions still installed under this row's feature; only the Dynamic
+    /// Island has any. They do nothing without it, so its uninstall asks
+    /// whether they leave too.
+    private var installedExtensions: [AppFeature] {
+        feature == .notch ? AppFeature.dynamicIslandExtensions.filter(\.isAvailable) : []
+    }
 
     /// Set only while this Mac cannot run the feature and it is not yet
     /// installed, so an install that predates the check keeps an ordinary
@@ -308,6 +724,7 @@ private struct FeatureHubRow: View {
 
     private var accessibilityTitle: String {
         let title = feature.hubTitle(l10n.s, hub: hub)
+        if feature == .notch { return "\(title). \(hub.experimentalBadge)" }
         return feature.isBeta ? "\(title). \(l10n.s.betaFeatureWarning)" : title
     }
 
@@ -322,11 +739,46 @@ private struct FeatureHubRow: View {
         }
     }
 
+    private var energySymbols: [String] {
+        switch feature.energyProfile {
+        case .idle: return ["leaf"]
+        case .mouse: return ["computermouse"]
+        case .pointer: return ["hand.point.up.left"]
+        case .keyboard: return ["keyboard"]
+        case .inputs: return ["computermouse", "keyboard"]
+        case .periodic: return ["clock.arrow.circlepath"]
+        }
+    }
+
     var body: some View {
-        HStack(spacing: 10) {
-            if installed, feature.hasNavigableSettingsDestination {
+        Group {
+            if feature == .finderNewFile, installed {
+                primaryRow.modifier(FinderNewFileExtensionNotice())
+            } else {
+                primaryRow
+            }
+        }
+        .padding(.vertical, 7)
+        .padding(.horizontal, 8)
+        .background(rowFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .onHover { hovering = $0 }
+        .alert(hub.notchUninstallTitle, isPresented: $confirmingExtensions) {
+            Button(hub.notchUninstallWithExtensions) { flip(to: false, alongside: installedExtensions) }
+            Button(hub.notchUninstallKeepExtensions) { flip(to: false) }
+            Button(hub.presetConfirmCancel, role: .cancel) {}
+        } message: {
+            Text(String(format: hub.notchUninstallMessageFormat,
+                        installedExtensions.map { $0.hubTitle(l10n.s, hub: hub) }
+                            .joined(separator: ", ")))
+        }
+    }
+
+    private var primaryRow: some View {
+        HStack(spacing: 12) {
+            if opensSettings {
                 Button {
-                    SettingsRouter.shared.request(feature.settingsDestination)
+                    SettingsRouter.shared.request(feature.settingsDestination,
+                                                  sidebarFeature: feature)
                 } label: {
                     rowContent(showsChevron: true)
                 }
@@ -342,57 +794,31 @@ private struct FeatureHubRow: View {
                     .opacity(unsupportedReason == nil ? 1 : 0.4)
                     .saturation(unsupportedReason == nil ? 1 : 0)
             }
-            if working {
-                ProgressView()
-                    .controlSize(.small)
-            } else if installed {
-                Button(hub.uninstallButton) { flip(to: false) }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .accessibilityLabel("\(hub.uninstallButton) \(accessibilityTitle)")
-            } else if let reason = unsupportedReason {
-                // .help() never fires on a disabled control, so the tooltip
-                // has to sit on this wrapper. Flattening it loses the only
-                // place the reason is shown.
-                HStack(spacing: 0) {
-                    Button(hub.installButton) { flip(to: true) }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .disabled(true)
-                        .accessibilityLabel("\(hub.installButton) \(accessibilityTitle). \(reason)")
-                }
-                .help(reason)
-            } else {
-                Button(hub.installButton) { flip(to: true) }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .accessibilityLabel("\(hub.installButton) \(accessibilityTitle)")
-            }
-        }
-        .padding(.vertical, 1)
-        .overlay {
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .fill(Color.accentColor.opacity(isHighlighted ? 0.10 : 0))
-                .allowsHitTesting(false)
+            metadata
+            installAction
         }
     }
 
+    private var rowFill: Color {
+        if isHighlighted { return Color.accentColor.opacity(0.10) }
+        return hovering && opensSettings ? Color.primary.opacity(0.04) : Color.clear
+    }
+
     private func rowContent(showsChevron: Bool) -> some View {
-        HStack(spacing: 10) {
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(installed
-                        ? AnyShapeStyle(Theme.spaceGradient)
-                        : AnyShapeStyle(Color.secondary.opacity(0.22)))
-                .frame(width: 30, height: 30)
-                .overlay(
-                    Image(systemName: symbolName)
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(installed ? AnyShapeStyle(.white) : AnyShapeStyle(.secondary))
-                )
+        HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     Text(feature.hubTitle(l10n.s, hub: hub))
                         .foregroundStyle(installed ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
+                    if feature == .notch {
+                        Text(hub.experimentalBadge.uppercased())
+                            .font(.system(size: 9, weight: .bold))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .foregroundStyle(.orange)
+                            .background(Capsule().fill(Color.orange.opacity(0.14)))
+                            .accessibilityHidden(true)
+                    }
                     if feature.isBeta {
                         Text(l10n.s.betaBadge)
                             .font(.system(size: 8, weight: .bold))
@@ -402,25 +828,11 @@ private struct FeatureHubRow: View {
                             .background(Capsule().fill(Color.accentColor))
                             .accessibilityHidden(true)
                     }
-                    ForEach(feature.permissions, id: \.self) { permission in
-                        Image(systemName: permission.symbolName)
-                            .font(.system(size: 9))
-                            .foregroundStyle(.tertiary)
-                            .help(permission.name(hub))
-                            .accessibilityHidden(true)
-                    }
-                    Text(energyLabel)
-                        .font(.system(size: 9))
-                        .foregroundStyle(.tertiary)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
-                        .background(Capsule().fill(Color.secondary.opacity(0.12)))
-                        .help(hub.energyHelp)
-                        .accessibilityHidden(true)
                 }
                 Text(feature.hubDescription(hub))
                     .font(.caption)
-                    .foregroundStyle(installed ? Color.secondary : Color.secondary.opacity(0.6))
+                    .foregroundStyle(installed ? Color.secondary : Color.secondary.opacity(0.7))
+                    .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 8)
             if showsChevron {
@@ -434,16 +846,73 @@ private struct FeatureHubRow: View {
         .contentShape(Rectangle())
     }
 
-    /// A quick, honest beat of feedback: the spinner shows the action landed,
-    /// then the row fades to its new state. The flip itself is instant.
-    private func flip(to install: Bool) {
-        guard !working else { return }
-        working = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
-            withAnimation(.easeOut(duration: 0.22)) {
-                FeatureRuntime.shared.setAvailable(feature, install)
+    /// Use a readable label instead of a row of tiny, unexplained symbols.
+    private var metadata: some View {
+        let explanation = (feature.permissions.map { $0.name(hub) } + [energyLabel])
+            .joined(separator: "\n")
+        return Button(feature.permissions.isEmpty ? energyLabel : hub.tabPermissions) {
+            showingMetadata.toggle()
+        }
+        .buttonStyle(.plain)
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .help(explanation)
+        .accessibilityLabel(explanation)
+        .popover(isPresented: $showingMetadata) {
+            // Symbols differ in width, so a centered icon column keeps the texts aligned.
+            Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 8) {
+                ForEach(feature.permissions, id: \.self) { permission in
+                    GridRow {
+                        Image(systemName: permission.symbolName)
+                            .gridColumnAlignment(.center)
+                            .accessibilityHidden(true)
+                        Text(permission.name(hub))
+                    }
+                }
+                GridRow {
+                    HStack(spacing: 2) {
+                        ForEach(energySymbols, id: \.self) { Image(systemName: $0) }
+                    }
+                    .accessibilityHidden(true)
+                    Text(energyLabel)
+                }
             }
-            working = false
+            .padding(14)
+        }
+    }
+
+    @ViewBuilder
+    private var installAction: some View {
+        if installed {
+            Button(hub.uninstallButton) {
+                if installedExtensions.isEmpty { flip(to: false) } else { confirmingExtensions = true }
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .accessibilityLabel("\(hub.uninstallButton) \(accessibilityTitle)")
+        } else if let reason = unsupportedReason {
+            // .help() never fires on a disabled control, so the tooltip
+            // has to sit on this wrapper. Flattening it loses the only
+            // place the reason is shown.
+            HStack(spacing: 0) {
+                Button(hub.installButton) { flip(to: true) }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(true)
+                    .accessibilityLabel("\(hub.installButton) \(accessibilityTitle). \(reason)")
+            }
+            .help(reason)
+        } else {
+            Button(hub.installButton) { flip(to: true) }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .accessibilityLabel("\(hub.installButton) \(accessibilityTitle)")
+        }
+    }
+
+    private func flip(to install: Bool, alongside companions: [AppFeature] = []) {
+        withAnimation(.easeOut(duration: 0.22)) {
+            FeatureRuntime.shared.setAvailable([feature] + companions, install)
         }
     }
 }
@@ -470,6 +939,9 @@ struct PermissionsPortalSections: View {
             PermissionPortalRow(permission: permission,
                                 hub: hub,
                                 status: status(for: permission))
+            if permission != visiblePermissions.last {
+                Divider().padding(.leading, 42)
+            }
         }
         .onAppear {
             // Statuses that only refresh at launch/activation get a fresh
@@ -482,9 +954,8 @@ struct PermissionsPortalSections: View {
             }
             DispatchQueue.global(qos: .userInitiated).async {
                 let finder = Permissions.automationStatus(for: .finder)
-                let terminal = Permissions.automationStatus(for: .terminal)
                 DispatchQueue.main.async {
-                    automation = [.finder: finder, .terminal: terminal]
+                    automation = [.finder: finder]
                 }
             }
         }
@@ -515,7 +986,7 @@ struct PermissionsPortalSections: View {
             case .unknown: return .unknown
             }
         case .automationFinder: return automationStatus(.finder)
-        case .automationTerminal: return automationStatus(.terminal)
+        case .automationPlayback: return .unknown
         case .audioCapture:
             // No public check exists for system audio capture; the mixer
             // reports a failed tap, which is the one readable signal.
@@ -529,6 +1000,9 @@ struct PermissionsPortalSections: View {
             case .denied, .undetermined: return .missing
             case .unknown: return .unknown
             }
+        case .calendar:
+            guard let access = permissions.calendarAccess else { return .unknown }
+            return access == .fullAccess ? .granted : .missing
         case .camera:
             switch permissions.camera {
             case .granted: return .granted
@@ -555,16 +1029,21 @@ private struct PermissionPortalRow: View {
     enum Status { case granted, missing, unknown }
 
     @ObservedObject private var l10n = L10n.shared
+    @Environment(\.colorScheme) private var colorScheme
     let permission: AppPermission
     let hub: FeatureHubStrings
     let status: Status
 
     var body: some View {
-        HStack(alignment: .top, spacing: 10) {
+        HStack(alignment: .top, spacing: 12) {
+            // The tile wears the status color, so a glance down the list
+            // shows what is granted before any word is read.
             Image(systemName: permission.symbolName)
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(.secondary)
-                .frame(width: 24, height: 24)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(statusColor)
+                .frame(width: 30, height: 30)
+                .background(statusColor.opacity(0.14),
+                            in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 8) {
                     Text(permission.name(hub))
@@ -574,9 +1053,11 @@ private struct PermissionPortalRow: View {
                 Text(permission.explainer(hub))
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                 Text(usedByLine)
                     .font(.caption)
                     .foregroundStyle(.tertiary)
+                    .fixedSize(horizontal: false, vertical: true)
                 if status == .granted, activeFeatures.isEmpty {
                     unusedCard
                 }
@@ -590,7 +1071,6 @@ private struct PermissionPortalRow: View {
                 .padding(.top, 2)
             }
         }
-        .padding(.vertical, 3)
         .accessibilityElement(children: .combine)
     }
 
@@ -609,7 +1089,7 @@ private struct PermissionPortalRow: View {
     private var statusChip: some View {
         HStack(spacing: 4) {
             Circle()
-                .fill(chipColor)
+                .fill(statusColor)
                 .frame(width: 6, height: 6)
             Text(chipText)
                 .font(.caption)
@@ -617,10 +1097,10 @@ private struct PermissionPortalRow: View {
         }
     }
 
-    private var chipColor: Color {
+    private var statusColor: Color {
         switch status {
-        case .granted: return .green
-        case .missing: return .orange
+        case .granted: return PanelMetricColor.green(for: colorScheme)
+        case .missing: return PanelMetricColor.orange(for: colorScheme)
         case .unknown: return .secondary
         }
     }
@@ -637,6 +1117,7 @@ private struct PermissionPortalRow: View {
         Text(hub.unusedBanner)
             .font(.caption)
             .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
             .padding(8)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
@@ -649,9 +1130,11 @@ private struct PermissionPortalRow: View {
         switch permission {
         case .accessibility, .screenRecording, .fullDiskAccess: return true
         case .notifications: return Permissions.shared.notifications == .undetermined
+        case .calendar: return Permissions.shared.calendarAccess == .notDetermined
+            || Permissions.shared.calendarAccess == .writeOnly
         case .camera: return Permissions.shared.camera == .undetermined
         case .microphone: return Permissions.shared.microphone == .undetermined
-        case .filesAndFolders, .automationFinder, .automationTerminal, .audioCapture,
+        case .filesAndFolders, .automationFinder, .automationPlayback, .audioCapture,
              .appManagement: return false
         }
     }
@@ -666,9 +1149,10 @@ private struct PermissionPortalRow: View {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
                 Permissions.shared.refresh()
             }
+        case .calendar: Permissions.shared.requestCalendar()
         case .camera: Permissions.shared.requestCamera()
         case .microphone: Permissions.shared.requestMicrophone()
-        case .filesAndFolders, .automationFinder, .automationTerminal, .audioCapture,
+        case .filesAndFolders, .automationFinder, .automationPlayback, .audioCapture,
              .appManagement:
             break
         }
@@ -681,9 +1165,10 @@ private struct PermissionPortalRow: View {
         case .fullDiskAccess: Permissions.shared.openFullDiskAccessSettings()
         case .filesAndFolders: Permissions.shared.openFilesAndFoldersSettings()
         case .notifications: Permissions.shared.openNotificationSettings()
-        case .automationFinder, .automationTerminal: Permissions.shared.openAutomationSettings()
+        case .automationFinder, .automationPlayback: Permissions.shared.openAutomationSettings()
         case .audioCapture: Permissions.shared.openAudioCaptureSettings()
         case .microphone: Permissions.shared.openMicrophoneSettings()
+        case .calendar: Permissions.shared.openCalendarSettings()
         case .camera: Permissions.shared.openCameraSettings()
         case .appManagement: Permissions.shared.openAppManagementSettings()
         }
@@ -693,69 +1178,108 @@ private struct PermissionPortalRow: View {
 // MARK: - Titles, descriptions and permission names
 
 extension AppFeature {
+    /// What an option that needs this feature says while it is uninstalled.
+    func enableReason(_ l10n: L10n) -> String {
+        FeatureStrings.notchEditor(l10n.language).enableFeature(hubTitle(l10n.s, hub: FeatureStrings.hub(l10n.language)))
+    }
+
+    /// Features, at this feature, for an option that needs it.
+    func showInFeatures() {
+        SettingsRouter.shared.request(FeatureSettingsDestination(.features), targetFeature: self)
+    }
+
     /// Titles reuse the strings users already see across the app; only names
     /// with no clean existing form live in the hub strings.
-    func hubTitle(_ s: Strings, hub: FeatureHubStrings) -> String {
+    func hubTitle(_ s: Strings, hub: FeatureHubStrings,
+                  language: AppLanguage = L10n.shared.language) -> String {
         switch self {
         case .switcher: return s.switcherSection
         case .dockPreview: return s.dockPreviewName
         case .dockClick: return hub.titleDockClick
         case .windowMaximizer: return s.windowMaximizeName
-        case .windowLayout: return FeatureStrings.windowLayout(L10n.shared.language).title
+        case .windowLayout: return FeatureStrings.windowLayout(language).title
         case .autoQuit: return s.autoQuitName
-        case .quitWindowProtection: return FeatureStrings.quitProtection(L10n.shared.language).name
+        case .spacesOrder: return s.spacesOrderName
+        case .quitWindowProtection: return FeatureStrings.quitProtection(language).name
         case .scrollInverter: return s.invertMouseScroll
+        case .scrollHorizontal: return s.scrollHorizontalName
+        case .scrollZoom: return s.zoomSection
         case .focusFollowsMouse: return s.focusFollowsMouseName
         case .smoothScroll: return s.smoothScrollName
+        case .linearScroll: return s.linearScrollName
+        case .scrollSpeed: return s.scrollSpeedName
         case .mouseAcceleration: return s.mouseAccelerationName
         case .mouseNavigation: return hub.titleMouseNavigation
-        case .mouseButtonShortcuts: return FeatureStrings.mouseButtons(L10n.shared.language).pageTitle
+        case .mouseButtonShortcuts: return FeatureStrings.mouseButtons(language).pageTitle
         case .middleClick: return s.middleClickSection
         case .keyboardDebounce: return s.keyDebounceName
-        case .textSnippets: return FeatureStrings.snippets(L10n.shared.language).pageTitle
-        case .superKey: return FeatureStrings.superKey(L10n.shared.language).pageTitle
+        case .textSnippets: return FeatureStrings.snippets(language).pageTitle
+        case .superKey: return FeatureStrings.superKey(language).pageTitle
         case .mouseClickDebounce:
-            return FeatureStrings.mouseClickDebounce(L10n.shared.language).title
-        case .clipboardHistory: return FeatureStrings.clipboard(L10n.shared.language).title
+            return FeatureStrings.mouseClickDebounce(language).title
+        case .clipboardHistory: return FeatureStrings.clipboard(language).title
         case .pastePlain: return s.pastePlainName
         case .finderCutPaste: return s.cutPasteName
-        case .finderRename: return FeatureStrings.finderRename(L10n.shared.language).hubTitle
+        case .finderRename: return FeatureStrings.finderRename(language).hubTitle
+        case .finderNewFile: return FeatureStrings.finderNewFile(language).title
         case .shelf: return s.shelfName
         case .urlCleaner: return s.urlCleanerName
         case .diskImageInstaller:
-            return FeatureStrings.diskImageInstaller(L10n.shared.language).title
+            return FeatureStrings.diskImageInstaller(language).title
         case .mixer: return s.mixerSection
         case .soundOutputSwitcher: return s.soundOutputSwitcherTitle
+        case .audioPriority: return hub.titleAudioPriority
         case .micMute: return s.micMuteName
         case .musicBlock: return hub.titleMusicBlock
         case .keepAwake: return s.keepAwakeTitle
-        case .brightness: return FeatureStrings.brightness(L10n.shared.language).pageTitle
+        case .brightness: return FeatureStrings.brightness(language).pageTitle
         case .extraBrightness: return s.extraBrightnessName
-        case .bluetoothSleep: return FeatureStrings.bluetoothSleep(L10n.shared.language).pageTitle
+        case .bluetoothSleep: return FeatureStrings.bluetoothSleep(language).pageTitle
+        case .displayModes: return FeatureStrings.displayModes(language).pageTitle
         case .quickLauncher: return s.launcherName
-        case .quickToggles: return FeatureStrings.quickToggles(L10n.shared.language).pageTitle
+        case .quickToggles: return FeatureStrings.quickToggles(language).pageTitle
+        case .quitApps: return s.quitAppsName
         case .colorPicker: return s.colorPickerName
         case .screenOCR: return s.ocrName
-        case .screenshot: return FeatureStrings.screenshot(L10n.shared.language).pageTitle
-        case .screenRecorder: return FeatureStrings.recorder(L10n.shared.language).pageTitle
-        case .cameraPreview: return FeatureStrings.cameraPreview(L10n.shared.language).pageTitle
-        case .radialMenu: return FeatureStrings.radialMenu(L10n.shared.language).pageTitle
-        case .scratchpad: return FeatureStrings.scratchpad(L10n.shared.language).pageTitle
-        case .commandBar: return FeatureStrings.commandBar(L10n.shared.language).pageTitle
+        case .screenshot: return FeatureStrings.screenshot(language).pageTitle
+        case .screenRecorder: return FeatureStrings.recorder(language).pageTitle
+        case .cameraPreview: return FeatureStrings.cameraPreview(language).pageTitle
+        case .wallpaper: return FeatureStrings.wallpaper(language).pageTitle
+        case .notchGestures: return FeatureStrings.notchGestures(language).title
+        case .notchTimer: return FeatureStrings.notchActivities(language).timer
+        case .notchAccessories: return FeatureStrings.notchActivities(language).accessories
+        case .notchNotifications: return FeatureStrings.notchNotifications(language).title
+        case .notchLyrics: return FeatureStrings.notchMusicExtras(language).lyrics
+        case .notchQueue: return FeatureStrings.notchMusicExtras(language).queue
+        case .notchLiveEqualizer: return FeatureStrings.notchMusicExtras(language).liveEqualizer
+        case .notchDownloads: return FeatureStrings.notchFiles(language).downloadsTitle
+        case .notchCalendar: return FeatureStrings.notchCalendar(language).title
+        case .notchAgents: return FeatureStrings.notchAgents(language).title
+        case .notchWatch: return FeatureStrings.notchWatch(language).title
+        case .notchMascot: return FeatureStrings.notchMascot(language).title
+        case .notch: return FeatureStrings.notch(language).title
+        case .radialMenu: return FeatureStrings.radialMenu(language).pageTitle
+        case .scratchpad: return FeatureStrings.scratchpad(language).pageTitle
+        case .commandBar: return FeatureStrings.commandBar(language).pageTitle
         case .cleaningMode: return s.cleaningMenuItem
         case .mediaTools: return s.mediaName
         case .cleaner: return s.cleanerName
         case .uninstaller: return s.uninstallerName
-        case .killProcess: return FeatureStrings.killProcess(L10n.shared.language).pageTitle
+        case .killProcess: return FeatureStrings.killProcess(language).pageTitle
+        case .portManager: return FeatureStrings.portManager(language).title
+        case .quickAI: return FeatureStrings.quickAI(language).pageTitle
+        case .dictation: return FeatureStrings.dictation(language).pageTitle
         case .homebrew: return s.homebrewName
-        case .appUpdates: return FeatureStrings.appUpdates(L10n.shared.language).pageTitle
+        case .appUpdates: return FeatureStrings.appUpdates(language).pageTitle
         case .monitorCPU: return s.monitorShowCPU
         case .monitorGPU: return s.monitorShowGPU
         case .monitorMemory: return s.monitorShowMemory
         case .monitorNetwork: return s.monitorShowNetwork
         case .monitorDisk: return s.diskSection
         case .monitorPower: return s.powerSection
-        case .fanControl: return FeatureStrings.fanControl(L10n.shared.language).title
+        case .connectedDevices: return FeatureStrings.connectedDevices(language).title
+        case .fanControl: return FeatureStrings.fanControl(language).title
+        case .menuBarCollapse: return FeatureStrings.menuBarCollapse(language).title
         }
     }
 
@@ -767,10 +1291,15 @@ extension AppFeature {
         case .windowMaximizer: return hub.descWindowMaximizer
         case .windowLayout: return hub.descWindowLayout
         case .autoQuit: return hub.descAutoQuit
+        case .spacesOrder: return L10n.shared.s.spacesOrderCaption
         case .quitWindowProtection: return FeatureStrings.quitProtection(L10n.shared.language).description
         case .scrollInverter: return hub.descScrollInverter
+        case .scrollHorizontal: return L10n.shared.s.scrollHorizontalCaption
+        case .scrollZoom: return L10n.shared.s.pinchZoom
         case .focusFollowsMouse: return L10n.shared.s.focusFollowsMouseCaption
         case .smoothScroll: return hub.descSmoothScroll
+        case .linearScroll: return L10n.shared.s.linearScrollCaption
+        case .scrollSpeed: return L10n.shared.s.scrollSpeedCaption
         case .mouseAcceleration: return L10n.shared.s.mouseAccelerationCaption
         case .mouseNavigation: return hub.descMouseNavigation
         case .mouseButtonShortcuts: return FeatureStrings.mouseButtons(L10n.shared.language).hubDescription
@@ -784,25 +1313,43 @@ extension AppFeature {
         case .pastePlain: return hub.descPastePlain
         case .finderCutPaste: return hub.descFinderCutPaste
         case .finderRename: return FeatureStrings.finderRename(L10n.shared.language).hubDescription
+        case .finderNewFile: return FeatureStrings.finderNewFile(L10n.shared.language).description
         case .shelf: return hub.descShelf
         case .urlCleaner: return hub.descURLCleaner
         case .diskImageInstaller:
             return FeatureStrings.diskImageInstaller(L10n.shared.language).hubDescription
         case .mixer: return hub.descMixer
         case .soundOutputSwitcher: return hub.descSoundOutputSwitcher
+        case .audioPriority: return hub.descAudioPriority
         case .micMute: return hub.descMicMute
         case .musicBlock: return hub.descMusicBlock
         case .keepAwake: return hub.descKeepAwake
         case .brightness: return FeatureStrings.brightness(L10n.shared.language).hubDescription
         case .extraBrightness: return hub.descExtraBrightness
         case .bluetoothSleep: return FeatureStrings.bluetoothSleep(L10n.shared.language).hubDescription
+        case .displayModes: return FeatureStrings.displayModes(L10n.shared.language).hubDescription
         case .quickLauncher: return hub.descQuickLauncher
         case .quickToggles: return FeatureStrings.quickToggles(L10n.shared.language).hubDescription
+        case .quitApps: return L10n.shared.s.quitAppsCaption
         case .colorPicker: return hub.descColorPicker
         case .screenOCR: return hub.descScreenOCR
         case .screenshot: return FeatureStrings.screenshot(L10n.shared.language).hubDescription
         case .screenRecorder: return FeatureStrings.recorder(L10n.shared.language).hubDescription
         case .cameraPreview: return FeatureStrings.cameraPreview(L10n.shared.language).hubDescription
+        case .wallpaper: return FeatureStrings.wallpaper(L10n.shared.language).hubDescription
+        case .notchGestures: return FeatureStrings.notchGestures(L10n.shared.language).description
+        case .notchTimer: return FeatureStrings.notchActivities(L10n.shared.language).timerDescription
+        case .notchAccessories: return FeatureStrings.notchActivities(L10n.shared.language).accessoryDescription
+        case .notchNotifications: return FeatureStrings.notchNotifications(L10n.shared.language).description
+        case .notchLyrics: return FeatureStrings.notchMusicExtras(L10n.shared.language).lyricsDescription
+        case .notchQueue: return FeatureStrings.notchMusicExtras(L10n.shared.language).queueDescription
+        case .notchLiveEqualizer: return FeatureStrings.notchMusicExtras(L10n.shared.language).liveEqualizerDescription
+        case .notchDownloads: return FeatureStrings.notchFiles(L10n.shared.language).downloadsDescription
+        case .notchCalendar: return FeatureStrings.notchCalendar(L10n.shared.language).description
+        case .notchAgents: return FeatureStrings.notchAgents(L10n.shared.language).hubDescription
+        case .notchWatch: return FeatureStrings.notchWatch(L10n.shared.language).description
+        case .notchMascot: return FeatureStrings.notchMascot(L10n.shared.language).hubDescription
+        case .notch: return FeatureStrings.notch(L10n.shared.language).description
         case .radialMenu: return FeatureStrings.radialMenu(L10n.shared.language).hubDescription
         case .scratchpad: return FeatureStrings.scratchpad(L10n.shared.language).hubDescription
         case .commandBar: return FeatureStrings.commandBar(L10n.shared.language).hubDescription
@@ -817,6 +1364,9 @@ extension AppFeature {
                 + FeatureStrings.whatsAppDownloads(L10n.shared.language).hubDescription
         case .uninstaller: return hub.descUninstaller
         case .killProcess: return FeatureStrings.killProcess(L10n.shared.language).hubDescription
+        case .portManager: return FeatureStrings.portManager(L10n.shared.language).hubDescription
+        case .quickAI: return FeatureStrings.quickAI(L10n.shared.language).hubDescription
+        case .dictation: return FeatureStrings.dictation(L10n.shared.language).hubDescription
         case .homebrew: return hub.descHomebrew
         case .appUpdates: return FeatureStrings.appUpdates(L10n.shared.language).hubDescription
         case .monitorCPU: return hub.descMonitorCPU
@@ -825,7 +1375,9 @@ extension AppFeature {
         case .monitorNetwork: return hub.descMonitorNetwork
         case .monitorDisk: return hub.descMonitorDisk
         case .monitorPower: return hub.descMonitorPower
+        case .connectedDevices: return FeatureStrings.connectedDevices(L10n.shared.language).hubDescription
         case .fanControl: return FeatureStrings.fanControl(L10n.shared.language).hubDescription
+        case .menuBarCollapse: return FeatureStrings.menuBarCollapse(L10n.shared.language).hubDescription
         }
     }
 }
@@ -839,9 +1391,10 @@ extension AppPermission {
         case .filesAndFolders: return hub.permFilesAndFolders
         case .notifications: return hub.permNotifications
         case .automationFinder: return hub.permAutomationFinder
-        case .automationTerminal: return hub.permAutomationTerminal
+        case .automationPlayback: return FeatureStrings.notchMusicExtras(L10n.shared.language).automationPermission
         case .audioCapture: return hub.permAudioCapture
         case .microphone: return FeatureStrings.recorder(L10n.shared.language).microphonePermissionName
+        case .calendar: return FeatureStrings.notchCalendar(L10n.shared.language).title
         case .camera: return FeatureStrings.cameraPreview(L10n.shared.language).permName
         case .appManagement: return FeatureStrings.settingsCategories(L10n.shared.language).appManagement
         }
@@ -855,10 +1408,11 @@ extension AppPermission {
         case .filesAndFolders: return hub.explainFilesAndFolders
         case .notifications: return hub.explainNotifications
         case .automationFinder: return hub.explainAutomationFinder
-        case .automationTerminal: return hub.explainAutomationTerminal
+        case .automationPlayback: return FeatureStrings.notchMusicExtras(L10n.shared.language).automationExplanation
         case .audioCapture: return hub.explainAudioCapture
         case .microphone:
             return FeatureStrings.recorder(L10n.shared.language).microphonePermissionExplain
+        case .calendar: return FeatureStrings.notchCalendar(L10n.shared.language).permission
         case .camera: return FeatureStrings.cameraPreview(L10n.shared.language).permExplain
         case .appManagement: return hub.explainAppManagement
         }

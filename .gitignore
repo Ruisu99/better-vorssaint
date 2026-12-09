@@ -16,7 +16,6 @@ dist/
 # Local-only working notes
 AGENTS.md
 CLAUDE.md
-E2E/
 
 # macOS noise
 .DS_Store
@@ -27,3 +26,4 @@ xcuserdata/
 .swiftpm/
 .cursor/
 .gemini/
+better-vorssaint/

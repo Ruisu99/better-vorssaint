@@ -18,21 +18,24 @@ final class QuitProtectionService: ObservableObject {
         let event: CGEvent
         let mode: QuitProtectionMode
         let targetProcessIdentifier: pid_t?
+        let switcherSessionGeneration: UInt64
     }
 
-    private static let syntheticMarker: Int64 = 0x5652535341494E54
-    private var tap: CFMachPort?
-    private var runLoopSource: CFRunLoopSource?
+    private static let syntheticMarker = OwnKeyEvent.quitProtectionMarker
+    private let tapCreation: EventTap.Creation
+    private var eventTap: EventTap?
     private var activationObserver: NSObjectProtocol?
     private var holdTimer: Timer?
     private var pendingExpiry: DispatchWorkItem?
     private var pending: Pending?
     private var swallowShortcut: QuitProtectionShortcut?
+    private var nativeSwitcherSessionActive = false
     private var frontmostBundleIdentifier: String?
     private var frontmostProcessIdentifier: pid_t?
     private let hud = QuitProtectionHUD()
 
-    private init() {
+    private init(tapCreation: EventTap.Creation = .live) {
+        self.tapCreation = tapCreation
         SessionActivity.shared.onChange { [weak self] _ in
             self?.syncWithPreferences()
         }
@@ -81,7 +84,14 @@ final class QuitProtectionService: ObservableObject {
     // MARK: Lifecycle
 
     private func start() {
-        guard !isRunning else { return }
+        if let current = eventTap {
+            // A tap the window server refused has ended its lifetime but stays
+            // here until its deferred teardown runs, and the session coming
+            // back is exactly what makes the re-arm refused. A resync in that
+            // gap has to install instead of treating the feature as running.
+            guard !current.isActive else { return }
+            stop()
+        }
         guard installTap() else { return }
         isRunning = true
         let frontmost = NSWorkspace.shared.frontmostApplication
@@ -92,89 +102,116 @@ final class QuitProtectionService: ObservableObject {
             object: nil,
             queue: .main
         ) { [weak self] note in
-            guard let self,
-                  let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
             else { return }
-            if let pending = self.pending, pending.targetProcessIdentifier != app.processIdentifier {
-                self.cancelPending()
-            }
-            self.frontmostBundleIdentifier = app.bundleIdentifier
-            self.frontmostProcessIdentifier = app.processIdentifier
+            self?.applicationDidActivate(app)
         }
+    }
+
+    private func applicationDidActivate(_ app: NSRunningApplication) {
+        if let pending, pending.targetProcessIdentifier != app.processIdentifier {
+            cancelPending()
+        }
+        // The native switcher activates an app only as its session ends, and
+        // a click on one of its icons ends it with Command still held.
+        nativeSwitcherSessionActive = false
+        frontmostBundleIdentifier = app.bundleIdentifier
+        frontmostProcessIdentifier = app.processIdentifier
     }
 
     private func stop() {
         cancelPending()
         swallowShortcut = nil
+        nativeSwitcherSessionActive = false
 
         if let activationObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(activationObserver)
         }
         activationObserver = nil
 
-        if let tap {
-            CGEvent.tapEnable(tap: tap, enable: false)
-            CFMachPortInvalidate(tap)
-        }
-        if let runLoopSource {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), runLoopSource, .commonModes)
-        }
-        tap = nil
-        runLoopSource = nil
+        eventTap?.stop()
+        eventTap = nil
         isRunning = false
     }
+
+    /// Releases the tap, its observer and any press in flight, for callers
+    /// outside this type.
+    func suspend() { stop() }
 
     private func installTap() -> Bool {
         let mask = CGEventMask(1 << CGEventType.keyDown.rawValue)
             | CGEventMask(1 << CGEventType.keyUp.rawValue)
             | CGEventMask(1 << CGEventType.flagsChanged.rawValue)
-        guard let tap = CGEvent.tapCreate(
-            tap: .cgSessionEventTap,
-            place: .headInsertEventTap,
-            options: .defaultTap,
-            eventsOfInterest: mask,
-            callback: { _, type, event, userInfo in
-                guard let userInfo else { return Unmanaged.passUnretained(event) }
-                let service = Unmanaged<QuitProtectionService>
-                    .fromOpaque(userInfo).takeUnretainedValue()
-                return service.handle(type: type, event: event)
+        let tap = EventTap(
+            mask: mask,
+            creation: tapCreation,
+            onRearmRefused: { [weak self] in self?.tapWasRefused($0) },
+            handler: { [weak self] type, event in
+                guard let self else { return Unmanaged.passUnretained(event) }
+                return self.handle(type: type, event: event)
             },
-            userInfo: Unmanaged.passUnretained(self).toOpaque()
-        ) else {
-            return false
-        }
-
-        self.tap = tap
-        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
-        runLoopSource = source
-        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
-        CGEvent.tapEnable(tap: tap, enable: true)
+            rearm: { [weak self] in
+                // The key up that ends the swallow, or the release of Command
+                // that closes the native switcher, may be among the events
+                // missed while the tap was off.
+                self?.forgetHeldKeysAfterDisable()
+                let enabled = AppFeature.quitWindowProtection.isAvailable
+                    && (self?.isEnabledForAnyShortcut ?? false)
+                return SessionActivitySupport.tapShouldRun(
+                    featureWanted: enabled,
+                    accessibilityGranted: AXIsProcessTrusted(),
+                    sessionIsActive: SessionActivity.shared.isActive
+                )
+            }
+        )
+        guard tap.install() else { return false }
+        eventTap = tap
         return true
+    }
+
+    /// Drops what the tap was watching for a key it will never see released.
+    private func forgetHeldKeysAfterDisable() {
+        swallowShortcut = nil
+        nativeSwitcherSessionActive = false
+        cancelPending()
+    }
+
+    /// The shared tap refused to re-arm and tore itself down: release it before
+    /// asking again. A resync that arrived in the gap may already have replaced
+    /// it, and that tap is left alone.
+    private func tapWasRefused(_ tap: EventTap) {
+        guard eventTap === tap else { return }
+        stop()
+        syncWithPreferences()
     }
 
     // MARK: Event routing
 
     private func handle(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
-        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            cancelPending()
-            let enabled = AppFeature.quitWindowProtection.isAvailable
-                && isEnabledForAnyShortcut
-            let shouldRearm = SessionActivitySupport.tapShouldRun(
-                featureWanted: enabled,
-                accessibilityGranted: AXIsProcessTrusted(),
-                sessionIsActive: SessionActivity.shared.isActive
-            )
-            if shouldRearm, let tap {
-                CGEvent.tapEnable(tap: tap, enable: true)
-            } else {
-                DispatchQueue.main.async { [weak self] in
-                    self?.stop()
-                    self?.syncWithPreferences()
-                }
-            }
+        guard isRunning, !isSynthetic(event) else {
             return Unmanaged.passUnretained(event)
         }
-        guard isRunning, !isSynthetic(event) else {
+
+        // The native switcher keeps the original app frontmost while another
+        // app is selected. Its Q must reach the Dock, never a confirmation
+        // targeting that original app. Track the Command chord without an AX
+        // query on the tap, including reverse navigation and dismissal.
+        if !event.flags.contains(.maskCommand) {
+            nativeSwitcherSessionActive = false
+        } else if type == .keyDown {
+            let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
+            if opensNativeSwitcher(keyCode: keyCode, flags: event.flags) {
+                nativeSwitcherSessionActive = true
+            } else if keyCode == 53 || (nativeSwitcherSessionActive
+                && GlobalShortcut.layoutKeyLabel(for: keyCode, usesCommand: true) == ".") {
+                nativeSwitcherSessionActive = false
+            }
+        }
+
+        // Ordinary typing still avoids consulting another service. A
+        // switcher-owned press must reach its tap, regardless of tap order.
+        if (hasPressInFlight || event.flags.contains(.maskCommand)),
+           deferToSwitcherIfNeeded() {
             return Unmanaged.passUnretained(event)
         }
 
@@ -189,6 +226,15 @@ final class QuitProtectionService: ObservableObject {
         }
     }
 
+    /// Read only the two app-switcher rows on Command key downs. Both the
+    /// combination and its enabled state can change while this tap is running;
+    /// ordinary typing, key releases and modifier changes never query the table.
+    private func opensNativeSwitcher(keyCode: Int64, flags: CGEventFlags) -> Bool {
+        QuitProtectionSupport.opensNativeSwitcher(
+            keyCode: keyCode, flags: flags,
+            entries: SymbolicHotKeys.entries(for: QuitProtectionSupport.nativeAppSwitcherIDs))
+    }
+
     private func handleKeyDown(_ event: CGEvent) -> Unmanaged<CGEvent>? {
         let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
         let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
@@ -196,6 +242,14 @@ final class QuitProtectionService: ObservableObject {
         if keyCode == 53, pending != nil {
             cancelPending()
             return nil
+        }
+
+        // Every branch below either needs Command held or belongs to a press
+        // already in flight, and reading which key this is costs an NSEvent
+        // plus a layout lookup on a tap that sees every keystroke on the Mac.
+        // Ordinary typing stops here.
+        guard event.flags.contains(.maskCommand) || hasPressInFlight else {
+            return Unmanaged.passUnretained(event)
         }
 
         let shortcut = matchingShortcut(for: event)
@@ -225,22 +279,24 @@ final class QuitProtectionService: ObservableObject {
             return Unmanaged.passUnretained(event)
         }
 
-        if isRepeat {
+        let flags = event.flags
+        let command = flags.contains(.maskCommand)
+        if isRepeat, command {
             return nil
         }
 
-        let flags = event.flags
-        let command = flags.contains(.maskCommand)
         let control = flags.contains(.maskControl)
         let option = flags.contains(.maskAlternate)
         let shift = flags.contains(.maskShift)
         let character = NSEvent(cgEvent: event)?.charactersIgnoringModifiers?.lowercased()
+        let commandLabel = GlobalShortcut.layoutKeyLabel(for: keyCode, usesCommand: true)
 
         switch configuration.mode {
         case .hold:
             guard QuitProtectionSupport.isBaseShortcut(
                 keyCharacter: character,
                 keyCode: keyCode,
+                commandLabel: commandLabel,
                 command: command,
                 control: control,
                 option: option,
@@ -257,6 +313,7 @@ final class QuitProtectionService: ObservableObject {
             guard QuitProtectionSupport.isBaseShortcut(
                 keyCharacter: character,
                 keyCode: keyCode,
+                commandLabel: commandLabel,
                 command: command,
                 control: control,
                 option: option,
@@ -272,9 +329,11 @@ final class QuitProtectionService: ObservableObject {
                     intervalMilliseconds: configuration.doublePressIntervalMilliseconds
                 ) {
                     let targetPid = pending.targetProcessIdentifier
+                    let generation = pending.switcherSessionGeneration
                     cancelPending()
                     swallowShortcut = shortcut
-                    confirm(shortcut: shortcut, event: event, targetProcessIdentifier: targetPid)
+                    confirm(shortcut: shortcut, event: event, targetProcessIdentifier: targetPid,
+                            switcherSessionGeneration: generation)
                     return nil
                 }
             }
@@ -286,6 +345,7 @@ final class QuitProtectionService: ObservableObject {
             if QuitProtectionSupport.isExtraShortcut(
                 keyCharacter: character,
                 keyCode: keyCode,
+                commandLabel: commandLabel,
                 command: command,
                 control: control,
                 option: option,
@@ -304,6 +364,7 @@ final class QuitProtectionService: ObservableObject {
             guard QuitProtectionSupport.isBaseShortcut(
                 keyCharacter: character,
                 keyCode: keyCode,
+                commandLabel: commandLabel,
                 command: command,
                 control: control,
                 option: option,
@@ -319,6 +380,13 @@ final class QuitProtectionService: ObservableObject {
     }
 
     private func handleKeyUp(_ event: CGEvent) -> Unmanaged<CGEvent>? {
+        // A release only matters to a press this service is holding. Command
+        // cannot be required here the way it is above: the release of Q may
+        // well arrive after Command was let go.
+        guard hasPressInFlight else {
+            return Unmanaged.passUnretained(event)
+        }
+
         let shortcut = matchingShortcut(for: event)
 
         if let swallow = swallowShortcut, shortcut == swallow {
@@ -359,6 +427,25 @@ final class QuitProtectionService: ObservableObject {
 
     // MARK: Confirmation state
 
+    /// A session may begin and end without this tap seeing a key: the
+    /// switcher can swallow it first. Invalidate old confirmations by the
+    /// existing session generation, not by panel visibility or notifications.
+    private func deferToSwitcherIfNeeded() -> Bool {
+        let ownership = AppSwitcher.shared.keyboardInputOwnership
+        if ownership.isOwned { nativeSwitcherSessionActive = false }
+        let switcherOwnsInput = ownership.isOwned || nativeSwitcherSessionActive
+        let stalePending = pending.map {
+            $0.switcherSessionGeneration != ownership.generation
+        } ?? false
+        if switcherOwnsInput || stalePending {
+            if hasPressInFlight {
+                cancelPending()
+                swallowShortcut = nil
+            }
+        }
+        return switcherOwnsInput
+    }
+
     private func beginPending(shortcut: QuitProtectionShortcut,
                               mode: QuitProtectionMode,
                               event: CGEvent) {
@@ -369,7 +456,8 @@ final class QuitProtectionService: ObservableObject {
         pending = Pending(shortcut: shortcut,
                           event: event,
                           mode: mode,
-                          targetProcessIdentifier: frontmostProcessIdentifier)
+                          targetProcessIdentifier: frontmostProcessIdentifier,
+                          switcherSessionGeneration: AppSwitcher.shared.keyboardInputOwnership.generation)
 
         let configuration = configuration(for: shortcut)
         switch mode {
@@ -400,15 +488,18 @@ final class QuitProtectionService: ObservableObject {
     }
 
     private func completeHold() {
-        guard let pending, pending.mode == .hold else { return }
+        guard !deferToSwitcherIfNeeded(),
+              let pending, pending.mode == .hold else { return }
         let shortcut = pending.shortcut
         let event = pending.event
         let targetPid = pending.targetProcessIdentifier
+        let generation = pending.switcherSessionGeneration
 
         swallowShortcut = shortcut
         cancelPending()
 
-        confirm(shortcut: shortcut, event: event, targetProcessIdentifier: targetPid)
+        confirm(shortcut: shortcut, event: event, targetProcessIdentifier: targetPid,
+                switcherSessionGeneration: generation)
     }
 
     private func cancelPending() {
@@ -454,17 +545,56 @@ final class QuitProtectionService: ObservableObject {
         let strings = FeatureStrings.quitProtection(L10n.shared.language)
         let title: String
         if extraModifierOnly {
-            title = String(format: strings.extraHUDFormat,
+            title = String(format: strings.extraHUDFormat(for: shortcut),
                            "\(modifierSymbol(configuration.extraModifier))\(shortcut.symbol)")
         } else if configuration.mode == .hold {
-            title = String(format: strings.holdHUDFormat, shortcut.symbol)
+            title = String(format: strings.holdHUDFormat(for: shortcut), shortcut.symbol)
         } else {
-            title = String(format: strings.doubleHUDFormat, shortcut.symbol)
+            title = String(format: strings.doubleHUDFormat(for: shortcut), shortcut.symbol)
         }
-        hud.show(title: title, detail: strings.cancelHint)
+        hud.show(title: title, detail: strings.cancelHint,
+                 holdDeadline: configuration.mode == .hold ? holdTimer?.fireDate : nil)
     }
 
     private func hideHUD() { hud.hide() }
+
+    // MARK: Selection confirmation
+
+    /// What the switcher needs to confirm a protected Q or W on its own. It
+    /// acts on the item it has selected rather than on the frontmost app, so
+    /// the tap above deliberately yields and cannot answer for it.
+    struct SelectionConfirmation {
+        let intervalMilliseconds: Double
+        let showsFeedback: Bool
+    }
+
+    /// Nil when this shortcut is unprotected for that app, which leaves the
+    /// switcher's immediate behavior exactly as it was.
+    func selectionConfirmation(for shortcut: QuitProtectionShortcut,
+                               bundleIdentifier: String?) -> SelectionConfirmation? {
+        guard AppFeature.quitWindowProtection.isAvailable else { return nil }
+        let configuration = configuration(for: shortcut)
+        guard configuration.enabled,
+              QuitProtectionSupport.scopeAllows(configuration.scope,
+                                                bundleIdentifier: bundleIdentifier,
+                                                exceptions: configuration.exceptions)
+        else { return nil }
+        return SelectionConfirmation(
+            intervalMilliseconds: QuitProtectionSupport.sanitizedDoublePressInterval(
+                configuration.doublePressIntervalMilliseconds),
+            showsFeedback: configuration.showFeedback)
+    }
+
+    /// The same panel the tap uses, so both places ask for the second press
+    /// in the same words and the same place.
+    func showSelectionHUD(for shortcut: QuitProtectionShortcut, on screen: NSScreen?) {
+        let strings = FeatureStrings.quitProtection(L10n.shared.language)
+        hud.show(title: String(format: strings.doubleHUDFormat(for: shortcut), shortcut.character.uppercased()),
+                 detail: strings.cancelHint,
+                 on: screen)
+    }
+
+    func hideSelectionHUD() { hud.hide() }
 
     private func modifierSymbol(_ modifier: QuitProtectionExtraModifier) -> String {
         switch modifier {
@@ -479,12 +609,21 @@ final class QuitProtectionService: ObservableObject {
     private func matchingShortcut(for event: CGEvent) -> QuitProtectionShortcut? {
         let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
         let character = NSEvent(cgEvent: event)?.charactersIgnoringModifiers?.lowercased()
+        // Read from the keycap cache; this tap runs on the main run loop, so a
+        // miss derives from the layout and backfills rather than answering nil.
+        let commandLabel = GlobalShortcut.layoutKeyLabel(for: keyCode, usesCommand: true)
         return QuitProtectionShortcut.allCases.first {
             QuitProtectionSupport.matchesKey(keyCharacter: character,
                                              keyCode: keyCode,
+                                             commandLabel: commandLabel,
                                              shortcut: $0)
         }
     }
+
+    /// A press this service took over: either waiting for the confirmation
+    /// that lets it through, or waiting for the release that closes it. Both
+    /// make the keys that follow this service's business.
+    private var hasPressInFlight: Bool { pending != nil || swallowShortcut != nil }
 
     private func isSynthetic(_ event: CGEvent) -> Bool {
         event.getIntegerValueField(.eventSourceUserData) == Self.syntheticMarker
@@ -493,8 +632,20 @@ final class QuitProtectionService: ObservableObject {
     private func confirm(shortcut: QuitProtectionShortcut,
                          event: CGEvent,
                          targetProcessIdentifier: pid_t?,
-                         removing modifier: QuitProtectionExtraModifier? = nil) {
-        if QuitProtectionSupport.usesNativeQuitRequest(for: shortcut),
+                         removing modifier: QuitProtectionExtraModifier? = nil,
+                         switcherSessionGeneration: UInt64? = nil) {
+        let ownership = AppSwitcher.shared.keyboardInputOwnership
+        guard !ownership.isOwned, !nativeSwitcherSessionActive,
+              switcherSessionGeneration.map({ $0 == ownership.generation }) ?? true else {
+            cancelPending()
+            swallowShortcut = nil
+            return
+        }
+        let targetApp = targetProcessIdentifier.flatMap(NSRunningApplication.init(processIdentifier:))
+        let targetBundleIdentifier = targetApp?.bundleIdentifier ?? frontmostBundleIdentifier
+        if QuitProtectionSupport.usesNativeQuitRequest(for: shortcut,
+                                                      bundleIdentifier: targetBundleIdentifier,
+                                                      confirmedWithExtraModifier: modifier != nil),
            requestQuit(targetProcessIdentifier: targetProcessIdentifier) {
             return
         }
@@ -509,12 +660,15 @@ final class QuitProtectionService: ObservableObject {
         return app.terminate()
     }
 
+    /// Answers whether the press was posted, so a failed copy never leaves the
+    /// key up travelling alone.
     private func postSyntheticKeyDown(from event: CGEvent,
-                                      removing modifier: QuitProtectionExtraModifier? = nil) {
-        let copy = event.copy()!
+                                      removing modifier: QuitProtectionExtraModifier? = nil) -> Bool {
+        guard let copy = event.copy() else { return false }
         if let modifier { copy.flags = flags(for: event, removing: modifier) }
         copy.setIntegerValueField(.eventSourceUserData, value: Self.syntheticMarker)
         copy.post(tap: .cghidEventTap)
+        return true
     }
 
     private func postSyntheticKeyUp(from event: CGEvent,
@@ -530,7 +684,7 @@ final class QuitProtectionService: ObservableObject {
 
     private func postSyntheticPress(from event: CGEvent,
                                     removing modifier: QuitProtectionExtraModifier? = nil) {
-        postSyntheticKeyDown(from: event, removing: modifier)
+        guard postSyntheticKeyDown(from: event, removing: modifier) else { return }
         postSyntheticKeyUp(from: event, removing: modifier)
     }
 

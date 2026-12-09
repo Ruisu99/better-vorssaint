@@ -10,18 +10,44 @@ import SwiftUI
 struct CommandBarView: View {
     /// Short enough to sit on one line, chosen to show three different things
     /// the bar can do that a list of commands would never reveal.
-    static var examples: [String] {
-        ["100 km to mi", "2+2*3", "battery", "fire"].filter {
-            $0 != "battery" || PowerSampler.hasInternalBattery
+    ///
+    /// The battery one is the localized word, because that is the word the
+    /// answer is titled with. As a fixed English "battery" the chip matched
+    /// nothing in the other twelve languages and led to an empty list, which
+    /// teaches the opposite of what an example is for. The other three hold
+    /// everywhere: the maths is language-free, the conversion parser already
+    /// takes each language's own word for "to", and the emoji names come from
+    /// Unicode, which spells them in English on purpose.
+    static func examples(_ text: CommandBarFeatureStrings) -> [String] {
+        var examples = ["100 km to mi", "2+2*3"]
+        if PowerSampler.hasInternalBattery {
+            examples.append(text.answerBatteryLabel.lowercased())
         }
+        examples.append("fire")
+        return examples
     }
     /// As tall as the list is ever allowed to be, so the panel never grows
     /// past what a laptop screen can show above the fold.
     static let listCeiling: CGFloat = 452
+    /// The field alone, as the compact bar shows it.
+    static let fieldHeight: CGFloat = 50
+    static let width: CGFloat = 560
+    /// The bar's width before its own chrome is added — the room the grid
+    /// lays its tiles out in.
+    private static let panelBaseWidth = width
     private static let homeChipID = "category.all"
+
+    /// Where this copy is drawn: the island's own, or the bar's window, which
+    /// follows how the bar was presented.
+    var presentation: CommandBarPresentation? = nil
 
     @ObservedObject private var service = CommandBarService.shared
     @ObservedObject private var l10n = L10n.shared
+    /// Watched, not read once: a tile size picked in Settings while the grid
+    /// stands open re-lays it at once instead of waiting for the next opening.
+    @AppStorage(DefaultsKey.commandBarEmojiTileSize) private var emojiTileSizeRaw = CommandBarEmojiTileSize.medium.rawValue
+    @ObservedObject private var uninstaller = AppUninstaller.shared
+    @ObservedObject private var homebrew = HomebrewManager.shared
     @Environment(\.colorScheme) private var colorScheme
     @FocusState private var searchFocused: Bool
 
@@ -97,13 +123,33 @@ struct CommandBarView: View {
 
     private var text: CommandBarFeatureStrings { FeatureStrings.commandBar(l10n.language) }
 
+    private var shownAs: CommandBarPresentation { presentation ?? service.presentation }
+
+    /// Out of the island the bar is the island's: black, or the open island's
+    /// own surface, and dark like it.
+    @ViewBuilder private var backdrop: some View {
+        switch shownAs {
+        case .window: HUDBackdrop(cornerRadius: 22, contrast: .high)
+        case .droplet: RoundedRectangle(cornerRadius: 22, style: .continuous).fill(Color.black)
+        case .island: Color.clear
+        }
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             searchBar
+            if let warning = service.uninstallWarning {
+                Label(warning, systemImage: "exclamationmark.triangle")
+                    .font(.callout)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 17)
+                    .padding(.bottom, 12)
+            }
             switch service.mode {
             case .search:
                 if showsCategoryChips {
-                    Divider()
+                    hairline
                     categoryChipsRow
                 }
                 if service.rows.isEmpty {
@@ -111,46 +157,72 @@ struct CommandBarView: View {
                     // fruitless search gets, or the panel is a room with no
                     // door in it.
                     if !trimmedQuery.isEmpty || service.activeCategory != nil {
-                        Divider()
+                        hairline
                         emptyState
                     }
                 } else {
-                    if !showsCategoryChips { Divider() }
+                    if !showsCategoryChips { hairline }
                     resultsList
                 }
             case .argument(let entryID):
-                Divider()
+                hairline
                 argumentCard(entryID: entryID)
             case .confirm(let entryID):
-                Divider()
+                hairline
                 confirmCard(entryID: entryID)
-            case .actions:
+            case .uninstallReview:
                 Divider()
+                uninstallReviewCard
+                UninstallerHomebrewLastLog(compact: true)
+            case .uninstallHomebrewConfirm:
+                Divider()
+                uninstallHomebrewConfirmCard
+            case .actions:
+                hairline
                 actionsList
             case .naming(let entryID):
-                Divider()
+                hairline
                 namingCard(entryID: entryID)
             case .capturingShortcut(let entryID):
-                Divider()
+                hairline
                 shortcutCard(entryID: entryID)
+            case .quickAI:
+                hairline
+                QuickAICommandBarPane()
             }
             // A footer under a bare field reads as a second row of chrome on
             // something meant to be one strip.
             if !service.isCompactHome {
-                Divider()
+                hairline
                 footer
             }
         }
-        .frame(width: 560)
-        .background(HUDBackdrop(cornerRadius: 22, contrast: .high))
+        .frame(width: Self.panelBaseWidth)
+        .environment(\.colorScheme, shownAs == .window ? colorScheme : .dark)
+        .background(backdrop)
         .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
-        .onAppear { focusSearch() }
+        .onAppear {
+            focusSearch()
+            service.barDidAppear()
+        }
         .onChange(of: service.presentationID) { _, _ in focusSearch() }
         .onChange(of: service.mode) { _, _ in focusSearch() }
+        // Typing as the drop still falls hurries it, so the bar shows what
+        // is being typed right away.
+        .onChange(of: service.query) { _, query in
+            if !query.isEmpty, service.presentation == .droplet { CommandBarDroplet.shared.hurry() }
+        }
+    }
+
+    /// Only the copy on screen asks for the keyboard: a hidden copy taking it
+    /// would hand its own empty text back to the search.
+    private var isShown: Bool {
+        presentation == .island ? service.presentation == .island : service.presentation != .island
     }
 
     private func focusSearch() {
-        DispatchQueue.main.async { searchFocused = true }
+        DispatchQueue.main.async { if isShown { searchFocused = true } }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { if isShown { searchFocused = true } }
     }
 
     // MARK: - Field
@@ -163,14 +235,21 @@ struct CommandBarView: View {
             // a mark left to follow the proposed height shrinks or vanishes
             // mid-layout. It is also the handle that carries the bar to
             // wherever the hand wants it; a double-click brings it home.
-            BrandMark(width: 22, tint: markTint)
-                .opacity(0.85)
-                .frame(width: 22, height: 22)
-                .allowsHitTesting(false)
-                .overlay(
-                    DragHandle()
-                        .help(text.dragHint)
-                )
+            if shownAs == .window {
+                BrandMark(width: 22, tint: markTint)
+                    .opacity(0.85)
+                    .frame(width: 22, height: 22)
+                    .allowsHitTesting(false)
+                    .overlay(
+                        DragHandle()
+                            .help(text.dragHint)
+                    )
+            } else {
+                // Out of the island, the companion is the bar's face, and the
+                // bar stays where the island put it.
+                CommandBarMascot(service: service)
+                    .frame(width: 22, height: 22)
+            }
             if case .naming(let entryID) = service.mode,
                let entry = service.entry(withID: entryID) {
                 Text(entry.title)
@@ -192,7 +271,7 @@ struct CommandBarView: View {
             }
             TextField(fieldPlaceholder, text: $service.query)
                 .textFieldStyle(.plain)
-                .font(.system(size: 16))
+                .font(.system(size: CommandBarChrome.fieldFontSize, weight: .regular))
                 .focused($searchFocused)
                 .disableAutocorrection(true)
                 .accessibilityLabel(text.pageTitle)
@@ -208,8 +287,14 @@ struct CommandBarView: View {
                 .buttonStyle(.plain)
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 14)
+        .padding(.horizontal, 18)
+        .padding(.vertical, 16)
+    }
+
+    private var hairline: some View {
+        Rectangle()
+            .fill(Color.primary.opacity(CommandBarChrome.hairlineOpacity(isDark: colorScheme == .dark)))
+            .frame(height: CommandBarChrome.hairlineHeight)
     }
 
     /// The collapsed bar has no footer, so the keys that still work (↓ to
@@ -262,14 +347,25 @@ struct CommandBarView: View {
                         }
                         .padding(.horizontal, 9)
                         .padding(.vertical, 7)
-                        .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                         .background(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
                                 .fill(index == service.actionIndex
                                       ? (action.isDestructive
                                          ? Color.red.opacity(0.12)
-                                         : Color.accentColor.opacity(0.14))
+                                         : Color.primary.opacity(CommandBarChrome.selectionOpacity(isDark: colorScheme == .dark)))
                                       : .clear)
+                        )
+                        // The results list's selected-row outline, in the
+                        // row's own colour.
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(index == service.actionIndex
+                                              ? (action.isDestructive
+                                                 ? Color.red
+                                                 : Color.accentColor).opacity(0.45)
+                                              : .clear,
+                                              lineWidth: 1)
                         )
                     }
                     .buttonStyle(.plain)
@@ -326,9 +422,10 @@ struct CommandBarView: View {
                 .padding(.horizontal, 17)
                 .padding(.top, 12)
             }
-            Text(text.shortcutCaptureHint)
+            Text(service.aliasWarning ?? text.shortcutCaptureHint)
                 .font(.system(size: 10.5))
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(service.aliasWarning == nil
+                                 ? AnyShapeStyle(.tertiary) : AnyShapeStyle(Color.orange))
                 .padding(.horizontal, 17)
                 .padding(.bottom, 12)
         }
@@ -340,6 +437,9 @@ struct CommandBarView: View {
             return String(format: text.argumentRangeFormat, range.lowerBound, range.upperBound)
         }
         if case .naming = service.mode { return text.aliasPlaceholder }
+        if case .quickAI = service.mode {
+            return FeatureStrings.quickAI(l10n.language).askPlaceholder
+        }
         return text.searchPlaceholder
     }
 
@@ -382,7 +482,31 @@ struct CommandBarView: View {
     }
 
     private var resultsList: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        let isEmojiGrid = service.isEmojiGridOpen || service.isEmojiResultSet
+        let hasPermissionHint = isEmojiGrid && service.rows.contains { needsPermission(for: $0) }
+        let tile = CommandBarEmojiTileSize.resolved(raw: emojiTileSizeRaw)
+        let gridHeaderHeight: CGFloat = hasPermissionHint ? 24 : 0
+        // Glyph box + caption + stack spacing + the tile's vertical inset.
+        let tileHeight = tile.glyphSize + 8 + 26 + 3 + 12
+        let fullWidthColumns = CommandBarEmojiTileSize.columns(
+            availableWidth: Self.panelBaseWidth, tileSize: tile)
+        let fullWidthGridHeight = CommandBarEmojiTileSize.contentHeight(
+            itemCount: service.rows.count, columns: fullWidthColumns, tileHeight: tileHeight,
+            headerHeight: gridHeaderHeight)
+        // A legacy scroller reserves space in the viewport. Count columns from
+        // the width it leaves, but only when the grid actually needs scrolling.
+        let hasLegacyScroller = NSScroller.preferredScrollerStyle == .legacy
+            && fullWidthGridHeight > Self.listCeiling
+        let scrollerWidth = hasLegacyScroller
+            ? NSScroller.scrollerWidth(for: .regular, scrollerStyle: .legacy) : 0
+        let gridAvailableWidth = Self.panelBaseWidth - scrollerWidth
+        let gridColumns = CommandBarEmojiTileSize.columns(
+            availableWidth: gridAvailableWidth, tileSize: tile)
+        let gridHeight = CommandBarEmojiTileSize.contentHeight(
+            itemCount: service.rows.count, columns: gridColumns, tileHeight: tileHeight,
+            headerHeight: gridHeaderHeight)
+
+        return VStack(alignment: .leading, spacing: 0) {
             if service.isShowingSuggestions, service.activeCategory == nil {
                 // A list of commands never says the bar can add up, convert or
                 // reach into another app's menus. Examples do, and clicking
@@ -392,7 +516,7 @@ struct CommandBarView: View {
                         .font(.system(size: 9, weight: .bold))
                         .tracking(0.5)
                         .foregroundStyle(.tertiary)
-                    ForEach(CommandBarView.examples, id: \.self) { example in
+                    ForEach(CommandBarView.examples(text), id: \.self) { example in
                         Button {
                             service.query = example
                         } label: {
@@ -411,36 +535,173 @@ struct CommandBarView: View {
                 .padding(.top, 10)
             }
             ScrollViewReader { proxy in
-                // The bar shows more than fits when nothing is typed, and a
-                // list with no scrollbar looks like a list that ends there.
-                ScrollView(showsIndicators: service.rows.count > 14) {
-                    LazyVStack(spacing: 1) {
-                        ForEach(Array(service.rows.enumerated()), id: \.element.id) { index, entry in
-                            // Every heading lives in the list, directly above
-                            // the rows it names.
-                            if let heading = service.sectionTitles[index] {
-                                sectionHeader(heading)
+                let scroll = ScrollView(showsIndicators: isEmojiGrid
+                                        ? gridHeight > Self.listCeiling
+                                        : service.rows.count > 14) {
+                    if isEmojiGrid {
+                        VStack(spacing: 0) {
+                            if hasPermissionHint {
+                                Label(text.needsPermissionHint,
+                                      systemImage: "exclamationmark.triangle.fill")
+                                    .font(.system(size: 10, weight: .medium))
+                                    .foregroundStyle(.orange)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.8)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.horizontal, 16)
+                                    .frame(height: gridHeaderHeight)
                             }
-                            row(entry, index: index)
-                                .id(entry.id)
+                            emojiGrid(tile: tile, columns: gridColumns)
                         }
+                    } else {
+                        rowsList
                     }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 8)
                 }
-                // A short list makes the panel exactly as tall as it needs to
-                // be. A long one is pinned to its ceiling instead: asking the
-                // layout for the ideal height of a hundred rows would measure
-                // every one of them and throw the laziness away.
-                .frame(maxHeight: Self.listCeiling)
-                .fixedSize(horizontal: false, vertical: service.rows.count <= 14)
-                .frame(minHeight: service.rows.count > 14 ? Self.listCeiling : nil)
+                Group {
+                    if isEmojiGrid {
+                        scroll.frame(height: min(gridHeight, Self.listCeiling))
+                    } else {
+                        // Preserve the row list's existing ideal-height and
+                        // lazy-loading behavior.
+                        scroll
+                            .frame(maxHeight: Self.listCeiling)
+                            .fixedSize(horizontal: false, vertical: service.rows.count <= 14)
+                            .frame(minHeight: service.rows.count > 14 ? Self.listCeiling : nil)
+                    }
+                }
                 .onChange(of: service.selectedIndex) { _, index in
                     guard service.rows.indices.contains(index) else { return }
                     proxy.scrollTo(service.rows[index].id)
                 }
             }
         }
+    }
+
+    /// The emoji category as tiles instead of rows: the glyph up front, its
+    /// name under it, the way the launchers people already use lay emoji out.
+    /// The grid stands for the whole emoji category, browsed empty-handed or
+    /// narrowed by what is typed, and for a search whose whole result set the
+    /// emoji catalog produced. A mixed result set falls back to the rows,
+    /// where the matched letters can be shown.
+    private func emojiGrid(tile: CommandBarEmojiTileSize, columns: Int) -> some View {
+        LazyVGrid(columns: Array(repeating: GridItem(.fixed(tile.tileSize), spacing: 6),
+                                 count: columns),
+                  spacing: 8) {
+            ForEach(Array(service.rows.enumerated()), id: \.element.id) { index, entry in
+                emojiTile(entry, index: index, tile: tile)
+                    .id(entry.id)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        // Reported for the arrow keys to walk the geometry the eyes see.
+        // Cleared when the list takes the space back, so Left and Right go
+        // back to walking the chips. A tile size picked in Settings re-lays
+        // the standing grid, and the walk has to follow the fresh geometry.
+        .onAppear { service.emojiGridColumns = columns }
+        .onChange(of: columns) { _, freshColumns in
+            service.emojiGridColumns = freshColumns
+        }
+        .onDisappear { service.emojiGridColumns = 0 }
+    }
+
+    private func needsPermission(for entry: CommandBarEntry) -> Bool {
+        if case .needsPermission = entry.trouble { return true }
+        return false
+    }
+
+    /// One tile of the emoji grid. The glyph reads from the title's head, the
+    /// caption from the name the row answers to — the title is written
+    /// "😀  grinning face", so the glyph is the first token by contract of the
+    /// catalog that builds it.
+    private func emojiTile(_ entry: CommandBarEntry, index: Int, tile: CommandBarEmojiTileSize) -> some View {
+        let parts = entry.title.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: true)
+        // A title of one token has no glyph to speak of: the word itself is
+        // the caption, and putting it where the glyph goes would draw it the
+        // size of an emoji. Only the catalog's own "😀  name" shape is a tile.
+        let glyph = parts.count > 1 ? String(parts[0]) : ""
+        let name = entry.matchTitle ?? (parts.count > 1
+            ? parts.dropFirst().joined(separator: " ")
+            : parts.first.map(String.init) ?? "")
+        let needsPermission = needsPermission(for: entry)
+        let isSelected = index == service.selectedIndex
+        return Button {
+            service.run(entry, fromClick: true)
+        } label: {
+            VStack(spacing: 3) {
+                Text(glyph)
+                    .font(.system(size: tile.glyphSize))
+                    .frame(height: tile.glyphSize + 8)
+                // Two whole lines for every tile, whatever the name's length:
+                // "fox" and "smiling face with open mouth" get the same box,
+                // so a row of tiles stays as tall as its neighbors and the
+                // grid reads as one plate instead of a ragged rug.
+                Text(name)
+                    .font(.system(size: 10))
+                    .lineLimit(2)
+                    .truncationMode(.tail)
+                    .multilineTextAlignment(.center)
+                    .foregroundStyle(needsPermission ? Color.orange : Color.secondary)
+                    .frame(height: 26, alignment: .top)
+            }
+            .frame(width: tile.tileSize)
+            .padding(.vertical, 6)
+            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(isSelected ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.04))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(Color.accentColor.opacity(isSelected ? 0.5 : 0), lineWidth: 1)
+            )
+            // The numbers ⌘1…⌘9 and the combination the person gave this emoji
+            // are taught on the list's rows, and the grid keeps both: a tile is
+            // the same row, only drawn wider. The number wins while Command is
+            // held, exactly as it does in the list.
+            .overlay(alignment: .topTrailing) {
+                if let hint = CommandBarEmojiTileHint.text(
+                    index: index, commandIsHeld: service.commandIsHeld,
+                    shortcut: service.rowShortcut(for: entry)?.displayString) {
+                    Text(hint)
+                        .font(.system(size: 9, weight: .semibold, design: .rounded))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 1.5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                .fill(Color.primary.opacity(0.06))
+                        )
+                        .padding(3)
+                }
+            }
+        }
+        .buttonStyle(.plain)
+        .help(needsPermission ? "\(entry.title), \(text.needsPermissionHint)" : entry.title)
+        .onHover { hovering in
+            if hovering { service.selectFromHover(index) }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(accessibilityLabel(entry))
+        .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
+    }
+
+    private var rowsList: some View {
+        LazyVStack(spacing: 1) {
+            ForEach(Array(service.rows.enumerated()), id: \.element.id) { index, entry in
+                // Every heading lives in the list, directly above
+                // the rows it names.
+                if let heading = service.sectionTitles[index] {
+                    sectionHeader(heading)
+                }
+                row(entry, index: index)
+                    .id(entry.id)
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 8)
     }
 
     private func categoryChip(_ source: CommandBarSource?, label: String) -> some View {
@@ -534,20 +795,37 @@ struct CommandBarView: View {
                     .opacity(isSelected ? 1 : 0)
             }
             .padding(.horizontal, 9)
-            .padding(.vertical, entry.isAnswer ? 9 : 7)
-            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .padding(.vertical, entry.isAnswer ? 9 : 8)
+            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(isSelected
+                          ? Color.primary.opacity(CommandBarChrome.selectionOpacity(isDark: colorScheme == .dark))
+                          : .clear)
+            )
+            // The fill alone drowns on the island's solid black, so the
+            // selected row also carries the outline the active category
+            // chip wears.
+            .overlay(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(isSelected ? Color.accentColor.opacity(0.14) : .clear)
+                    .strokeBorder(Color.accentColor.opacity(isSelected ? 0.45 : 0), lineWidth: 1)
             )
         }
         .buttonStyle(.plain)
         .onHover { hovering in
             if hovering { service.selectFromHover(index) }
         }
+        .modifier(FileRowDragModifier(path: Self.draggableFilePath(of: entry)))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(accessibilityLabel(entry))
         .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
+    }
+
+    /// Only rows Spotlight found are real files someone may want to carry
+    /// elsewhere; apps, commands and the rest have nothing to drag out.
+    private static func draggableFilePath(of entry: CommandBarEntry) -> String? {
+        guard entry.id.hasPrefix("file."), let path = entry.revealPath else { return nil }
+        return path
     }
 
     /// Everything the eye gets from a row, said in words: the name, where it
@@ -562,6 +840,7 @@ struct CommandBarView: View {
         switch entry.trouble {
         case .needsSetup(let feature, _): parts.append(String(format: text.needsSetupFormat, feature))
         case .needsPermission: parts.append(text.needsPermissionHint)
+        case .warning(let message): parts.append(message)
         case nil: break
         }
         return parts.filter { !$0.isEmpty }.joined(separator: ", ")
@@ -572,10 +851,12 @@ struct CommandBarView: View {
     @ViewBuilder
     private func titleView(_ entry: CommandBarEntry) -> some View {
         if entry.isAnswer {
+            let font = Font.system(size: 17, weight: .semibold, design: .rounded)
             Text(entry.title)
-                .font(.system(size: 17, weight: .semibold, design: .rounded))
+                // Tabular digits keep a sum steady while typing; in a color
+                // value they leave gaps between letters and digits.
+                .font(entry.isColor ? font : font.monospacedDigit())
                 .foregroundStyle(.primary)
-                .monospacedDigit()
                 .lineLimit(1)
                 .truncationMode(.middle)
         } else {
@@ -624,6 +905,11 @@ struct CommandBarView: View {
                 .font(.system(size: 10.5))
                 .foregroundStyle(.orange)
                 .lineLimit(1)
+        case .warning(let message):
+            Text(message)
+                .font(.system(size: 10.5))
+                .foregroundStyle(.orange)
+                .lineLimit(2)
         case nil:
             // A row under a heading that already names its area carries no
             // caption at all, which makes the browse list read as one column
@@ -652,8 +938,9 @@ struct CommandBarView: View {
                     .frame(width: 30, height: 30)
             }
             if entry.isActive {
+                let statusColor: Color = if case .warning = entry.trouble { .orange } else { .green }
                 Circle()
-                    .fill(.green)
+                    .fill(statusColor)
                     .frame(width: 7, height: 7)
                     // A ring keeps the dot legible on top of a colorful icon.
                     .overlay(Circle().strokeBorder(Color(nsColor: .windowBackgroundColor), lineWidth: 1.2))
@@ -675,22 +962,16 @@ struct CommandBarView: View {
                 .aspectRatio(contentMode: .fit)
                 .frame(width: 28, height: 28)
         case .clipboardImage(let name):
-            if let thumbnail = ClipboardImageStore.thumbnail(named: name) {
-                Image(nsImage: thumbnail)
-                    .resizable()
-                    .aspectRatio(contentMode: .fill)
-                    .frame(width: 28, height: 28)
-                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-            } else {
-                Image(systemName: "photo")
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundStyle(Color.primary.opacity(0.85))
-            }
+            ClipboardThumbnailImage(source: .stored(name: name), contentMode: .fill)
+                .frame(width: 28, height: 28)
+                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
         case .filePath(let path):
             Image(nsImage: CommandBarIconCache.icon(forPath: path))
                 .resizable()
                 .aspectRatio(contentMode: .fit)
                 .frame(width: 28, height: 28)
+        case .color(let color):
+            ColorSwatch(color: color, size: 22)
         }
     }
 
@@ -777,6 +1058,323 @@ struct CommandBarView: View {
         }
     }
 
+    // MARK: - Uninstall review
+
+    /// The full leftover-files checklist, in place for `.uninstallReview` -
+    /// the same categories, sizes and per-item toggles `UninstallerView`
+    /// shows in Settings, just inline in the bar. Homebrew-managed apps are
+    /// handled here too, not handed off to Settings: `.uninstallHomebrewConfirm`
+    /// guards the extra confirmation `brew uninstall` needs, and
+    /// the Homebrew card renders its live progress inline.
+    @ViewBuilder
+    private var uninstallReviewCard: some View {
+        switch uninstaller.phase {
+        case .empty:
+            VStack(spacing: 12) {
+                Text(l10n.s.uninstallerSelectionUnavailable)
+                    .foregroundStyle(.secondary)
+                Button(l10n.s.uninstallerCancel) { service.stepBack() }
+            }
+            .padding(20)
+        case .scanning:
+            uninstallReviewBusy(l10n.s.uninstallerScanning)
+        case .results:
+            uninstallReviewChecklist
+        case .removing:
+            uninstallReviewBusy(l10n.s.uninstallerRemoving)
+        case let .done(freed, failed):
+            uninstallReviewDone(freed: freed, failed: failed)
+        }
+    }
+
+    private func uninstallReviewBusy(_ message: String) -> some View {
+        VStack(spacing: 10) {
+            ProgressView()
+                .controlSize(.small)
+            Text(message)
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+            if let target = uninstaller.target {
+                HStack(spacing: 7) {
+                    Image(nsImage: target.icon)
+                        .resizable()
+                        .frame(width: 18, height: 18)
+                    Text(target.name)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .lineLimit(1)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 22)
+    }
+
+    private var uninstallReviewChecklist: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            uninstallReviewHeader
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 8) {
+                    ForEach(AppUninstaller.Category.allCases, id: \.self) { category in
+                        let group = uninstaller.items.filter { $0.category == category }
+                        if !group.isEmpty {
+                            uninstallCategoryGroup(group, category: category)
+                        }
+                    }
+                }
+                .padding(.horizontal, 17)
+            }
+            .frame(maxHeight: Self.listCeiling - 90)
+            Divider().padding(.horizontal, 17)
+            uninstallHomebrewStatus
+            uninstallReviewFooter
+        }
+        .padding(.vertical, 12)
+    }
+
+    /// Live progress for a Homebrew-managed app's removal, shown inline once
+    /// confirmed - the same view the menu panel already shows in its own
+    /// small floating window, so nothing here is rebuilt from scratch.
+    @ViewBuilder
+    private var uninstallHomebrewStatus: some View {
+        if uninstaller.homebrewCheckFailed {
+            UninstallerHomebrewFailureNote(onRetry: uninstaller.retryHomebrewCheck)
+                .padding(.horizontal, 17)
+        } else if let package = uninstaller.selectedHomebrewPackage {
+            if let status = homebrew.operationStatus,
+               status.action == .uninstall,
+               status.package?.id == package.id {
+                HomebrewOperationOutputView(homebrew: homebrew, output: .status(status), compact: true)
+                    .padding(.horizontal, 17)
+                if let tap = homebrew.untrustedTap {
+                    HomebrewTrustCard(tap: tap, compact: true)
+                        .padding(.horizontal, 17)
+                }
+                if let error = homebrew.errorMessage, !error.isEmpty {
+                    Label(error, systemImage: "exclamationmark.triangle.fill")
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, 17)
+                }
+            } else {
+                Label(String(format: l10n.s.uninstallerHomebrewPackageFormat, package.displayName),
+                      systemImage: "shippingbox")
+                    .font(.system(size: 9.5))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 17)
+            }
+            Divider().padding(.horizontal, 17)
+        }
+    }
+
+    private var uninstallReviewHeader: some View {
+        HStack(spacing: 9) {
+            if let target = uninstaller.target {
+                Image(nsImage: target.icon)
+                    .resizable()
+                    .frame(width: 26, height: 26)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(target.name)
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .lineLimit(1)
+                    Text(target.bundleID ?? target.url.path)
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+            }
+            Spacer(minLength: 0)
+            VStack(alignment: .trailing, spacing: 1) {
+                Text(Self.uninstallByteString(uninstaller.totalSize))
+                    .font(.system(size: 12, weight: .semibold, design: .rounded))
+                    .monospacedDigit()
+                Text(l10n.s.uninstallerFoundTitle)
+                    .font(.system(size: 9))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.horizontal, 17)
+    }
+
+    private func uninstallCategoryGroup(_ group: [AppUninstaller.Leftover],
+                                        category: AppUninstaller.Category) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(uninstallCategoryLabel(category).uppercased())
+                .font(.system(size: 9, weight: .semibold))
+                .foregroundStyle(.tertiary)
+            ForEach(group) { item in
+                uninstallReviewRow(item)
+            }
+        }
+    }
+
+    private func uninstallReviewRow(_ item: AppUninstaller.Leftover) -> some View {
+        HStack(spacing: 7) {
+            Toggle(item.name, isOn: uninstallIncludeBinding(item))
+                .labelsHidden()
+                .toggleStyle(.checkbox)
+                .focusable(interactions: .edit)
+                .onKeyPress(.space) {
+                    let included = uninstaller.items.first(where: { $0.id == item.id })?.include ?? false
+                    uninstaller.setInclude(!included, for: item.id)
+                    return .handled
+                }
+                .disabled(uninstaller.isRemoving)
+            Image(nsImage: NSWorkspace.shared.icon(forFile: item.url.path))
+                .resizable()
+                .frame(width: 16, height: 16)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(item.name)
+                    .font(.system(size: 11))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                HStack(spacing: 5) {
+                    if item.confidence == .related {
+                        Label(l10n.s.cleanerOptionalSection, systemImage: "questionmark.circle")
+                            .foregroundStyle(.orange)
+                    }
+                    Text(item.url.deletingLastPathComponent().path
+                            .replacingOccurrences(of: NSHomeDirectory(), with: "~"))
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                        .truncationMode(.head)
+                }
+                .font(.system(size: 9.5))
+            }
+            Spacer(minLength: 0)
+            Button {
+                NSWorkspace.shared.activateFileViewerSelecting([item.url])
+            } label: {
+                Image(systemName: "folder")
+            }
+            .buttonStyle(.plain)
+            .help(l10n.s.cleanerRevealInFinder)
+            .accessibilityLabel(l10n.s.cleanerRevealInFinder)
+            Text(Self.uninstallByteString(item.size))
+                .font(.system(size: 10))
+                .monospacedDigit()
+                .foregroundStyle(.secondary)
+        }
+        .frame(minHeight: 22)
+    }
+
+    private var uninstallReviewFooter: some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 1) {
+                Text(String(format: l10n.s.uninstallerSelectedFormat,
+                            uninstaller.items.filter(\.include).count, uninstaller.items.count))
+                    .font(.system(size: 11, weight: .medium))
+                Text(Self.uninstallByteString(uninstaller.selectedSize))
+                    .font(.system(size: 9.5))
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button(l10n.s.uninstallerCancel) { service.stepBack() }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            Button {
+                service.runSelected()
+            } label: {
+                Label(uninstaller.selectedHomebrewPackage == nil
+                      ? l10n.s.uninstallerRemove : l10n.s.homebrewUninstall,
+                      systemImage: "trash")
+                    .font(.system(size: 11, weight: .semibold))
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+            .tint(.red)
+            .disabled(!uninstaller.canRemoveSelected
+                      || (uninstaller.selectedHomebrewPackage != nil && homebrew.isBusy))
+        }
+        .padding(.horizontal, 17)
+    }
+
+    private func uninstallReviewDone(freed: Int64, failed: [AppUninstaller.Leftover]) -> some View {
+        VStack(spacing: 9) {
+            Image(systemName: UninstallerSupport.doneSymbol(hasLeftovers: !failed.isEmpty))
+                .font(.system(size: 28))
+                .foregroundStyle(failed.isEmpty ? .green : .orange)
+            Text(l10n.s.uninstallerDoneTitle)
+                .font(.system(size: 13, weight: .bold))
+            Text(String(format: l10n.s.uninstallerFreedFormat, Self.uninstallByteString(freed)))
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+            if !failed.isEmpty {
+                UninstallFailureNote(items: failed, compact: true)
+                    .padding(.horizontal, 17)
+            }
+            Button(l10n.s.uninstallerAnother) { service.runSelected() }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 22)
+    }
+
+    private func uninstallIncludeBinding(_ item: AppUninstaller.Leftover) -> Binding<Bool> {
+        Binding(
+            get: { uninstaller.items.first(where: { $0.id == item.id })?.include ?? false },
+            set: { uninstaller.setInclude($0, for: item.id) }
+        )
+    }
+
+    private func uninstallCategoryLabel(_ category: AppUninstaller.Category) -> String {
+        switch category {
+        case .app: return l10n.s.uninstallerCatApp
+        case .support: return l10n.s.uninstallerCatSupport
+        case .caches: return l10n.s.uninstallerCatCaches
+        case .preferences: return l10n.s.uninstallerCatPreferences
+        case .containers: return l10n.s.uninstallerCatContainers
+        case .logs: return l10n.s.uninstallerCatLogs
+        case .state: return l10n.s.uninstallerCatState
+        case .other: return l10n.s.uninstallerCatOther
+        }
+    }
+
+    private static func uninstallByteString(_ bytes: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    }
+
+    /// Guards a Homebrew-managed app's removal, the same extra step the
+    /// Settings page and menu panel already ask for before running `brew
+    /// uninstall` - styled like `confirmCard` since it is the same kind of
+    /// destructive guard, just reached from the checklist instead of a row.
+    private var uninstallHomebrewConfirmCard: some View {
+        VStack(spacing: 6) {
+            if let target = uninstaller.target, let package = uninstaller.selectedHomebrewPackage {
+                HStack(spacing: 10) {
+                    Image(nsImage: target.icon)
+                        .resizable()
+                        .frame(width: 26, height: 26)
+                    VStack(alignment: .leading, spacing: 1.5) {
+                        Text(l10n.s.homebrewConfirmUninstallTitle)
+                            .font(.system(size: 13, weight: .semibold))
+                        Text(String(format: l10n.s.homebrewConfirmUninstallBodyFormat, package.displayName))
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button(l10n.s.uninstallerCancel) { service.stepBack() }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    Button(l10n.s.homebrewUninstall) { service.runSelected() }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .tint(.red)
+                }
+                .padding(12)
+                .background(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(Color.red.opacity(0.09))
+                )
+                .padding(.horizontal, 12)
+                .padding(.vertical, 12)
+            }
+        }
+    }
+
     // MARK: - Footer
 
     private var footer: some View {
@@ -789,18 +1387,56 @@ struct CommandBarView: View {
                 .font(.system(size: 9, weight: .semibold, design: .rounded))
                 .foregroundStyle(.tertiary)
             Spacer()
-            if service.canOpenActions {
-                Text("⌘K")
-                    .font(.system(size: 9, weight: .semibold, design: .rounded))
+            if service.mode == .quickAI {
+                Image(systemName: "return")
+                    .font(.system(size: 8))
                     .foregroundStyle(.tertiary)
-                Text(text.actionsHint)
+                Text(FeatureStrings.quickAI(l10n.language).send)
                     .font(.system(size: 9))
                     .foregroundStyle(.tertiary)
-                    .padding(.trailing, 4)
+                Text("Esc")
+                    .font(.system(size: 9, weight: .semibold, design: .rounded))
+                    .foregroundStyle(.tertiary)
+            } else {
+                if AppFeature.quickAI.isAvailable {
+                    Text(QuickAIService.shared.commandBarKey().displayName)
+                        .font(.system(size: 9, weight: .semibold, design: .rounded))
+                        .foregroundStyle(.tertiary)
+                    Text(FeatureStrings.quickAI(l10n.language).pageTitle)
+                        .font(.system(size: 9))
+                        .foregroundStyle(.tertiary)
+                        .padding(.trailing, 4)
+                }
+                if service.canOpenActions {
+                    Text("⌘K")
+                        .font(.system(size: 9, weight: .semibold, design: .rounded))
+                        .foregroundStyle(.tertiary)
+                    Text(text.actionsHint)
+                        .font(.system(size: 9))
+                        .foregroundStyle(.tertiary)
+                        .padding(.trailing, 4)
+                }
+                Text(service.isShowingSuggestions && !service.categoryChips.isEmpty ? "⌃P ⌃N ↑↓ ←→" : "⌃P ⌃N ↑↓")
+                    .font(.system(size: 9, weight: .semibold, design: .rounded))
+                    .foregroundStyle(.tertiary)
+                Image(systemName: "return")
+                    .font(.system(size: 8))
+                    .foregroundStyle(.tertiary)
+                Text("Esc")
+                    .font(.system(size: 9, weight: .semibold, design: .rounded))
+                    .foregroundStyle(.tertiary)
             }
             Text(service.isShowingSuggestions && !service.categoryChips.isEmpty ? "⌃P ⌃N ↑↓ ←→" : "⌃P ⌃N ↑↓")
                 .font(.system(size: 9, weight: .semibold, design: .rounded))
                 .foregroundStyle(.tertiary)
+            if service.selectedEntry?.reusableExpression != nil {
+                Text("⇥")
+                    .font(.system(size: 9, weight: .semibold, design: .rounded))
+                    .foregroundStyle(.tertiary)
+                Text(text.reuseHint)
+                    .font(.system(size: 9))
+                    .foregroundStyle(.tertiary)
+            }
             Image(systemName: "return")
                 .font(.system(size: 8))
                 .foregroundStyle(.tertiary)
@@ -865,5 +1501,110 @@ enum CommandBarIconCache {
         let result = NSImage(size: size)
         result.addRepresentation(rep)
         return result
+    }
+}
+
+/// The companion as the bar's face: it glances about as you type, thinks
+/// while answers load, hops when they arrive and looks lost when nothing
+/// matches.
+private struct CommandBarMascot: View {
+    @ObservedObject var service: CommandBarService
+    @State private var cue: NotchMascotCue?
+    @State private var cueID = 0
+
+    private var mood: NotchMascotMood {
+        NotchMascotSupport.commandBarMood(query: service.query, hasResults: !service.rows.isEmpty,
+                                          searching: service.awaitsAnswers)
+    }
+
+    var body: some View {
+        NotchMascotView(look: NotchMascotSupport.look(), mood: mood, size: 22, cue: cue, cueID: cueID)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+            // Its eyes go along what is typed, and come back once typing stops.
+            .onChange(of: service.query) { _, query in
+                cue = .look(NotchMascotSupport.readingGaze(for: query))
+                cueID += 1
+            }
+            // After the look, so results arriving with a keystroke win.
+            .onChange(of: mood) { old, new in
+                guard NotchMascotSupport.celebrates(from: old, to: new, query: service.query,
+                                                    hasResults: !service.rows.isEmpty) else { return }
+                cue = .celebrate
+                cueID += 1
+            }
+    }
+}
+
+/// Lets a found file be dragged out of the bar as a copy. The drag is an
+/// AppKit session carrying only the file's URL, like a Shelf tile's: SwiftUI's
+/// `onDrag` copies the whole file into its own drag cache even when handed a
+/// URL, while this way Finder copies the original under its own name and
+/// other apps still take the file as an attachment. A plain click still
+/// reaches the row's button, since the drag only starts once the pointer moves.
+private struct FileRowDragModifier: ViewModifier {
+    let path: String?
+    @State private var source = FileDragSource()
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if let path {
+            content
+                .background(FileDragAnchor(source: source))
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 4)
+                        .onChanged { _ in source.begin(path: path) }
+                )
+        } else {
+            content
+        }
+    }
+}
+
+private final class FileDragSource: NSObject, NSDraggingSource {
+    weak var view: NSView?
+    private var isDragging = false
+
+    func begin(path: String) {
+        // The gesture keeps reporting while the pointer moves; only the first
+        // report starts a session, and only from a real drag event.
+        guard !isDragging, let view, let event = NSApp.currentEvent,
+              event.type == .leftMouseDragged else { return }
+        isDragging = true
+        let item = NSDraggingItem(pasteboardWriter: URL(fileURLWithPath: path) as NSURL)
+        let point = view.convert(event.locationInWindow, from: nil)
+        item.setDraggingFrame(NSRect(x: point.x - 16, y: point.y - 16, width: 32, height: 32),
+                              contents: NSWorkspace.shared.icon(forFile: path))
+        view.beginDraggingSession(with: [item], event: event, source: self)
+    }
+
+    func draggingSession(_ session: NSDraggingSession,
+                         sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
+        .copy
+    }
+
+    func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint,
+                         operation: NSDragOperation) {
+        isDragging = false
+    }
+}
+
+/// The row's own AppKit view, which the drag session starts from. It never
+/// takes the mouse, so clicks and hovers still land on the SwiftUI row.
+private struct FileDragAnchor: NSViewRepresentable {
+    let source: FileDragSource
+
+    func makeNSView(context: Context) -> NSView {
+        let view = PassthroughView()
+        source.view = view
+        return view
+    }
+
+    func updateNSView(_ view: NSView, context: Context) {
+        source.view = view
+    }
+
+    private final class PassthroughView: NSView {
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
     }
 }

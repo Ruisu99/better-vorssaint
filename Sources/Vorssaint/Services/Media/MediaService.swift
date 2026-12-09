@@ -3,6 +3,7 @@
 
 import AppKit
 import AVFoundation
+import Darwin
 import ImageIO
 import UniformTypeIdentifiers
 import Vision
@@ -125,6 +126,62 @@ private final class MediaCancellationToken {
     }
 }
 
+private final class AsyncResultBox<T>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var result: Result<T, Error>?
+
+    func set(_ result: Result<T, Error>) {
+        lock.lock()
+        self.result = result
+        lock.unlock()
+    }
+
+    func get() -> Result<T, Error>? {
+        lock.lock()
+        defer { lock.unlock() }
+        return result
+    }
+}
+
+/// The containing window keeps its own export accessible when the user
+/// leaves the media page and opens it again.
+final class MediaWorkspaceHost {
+    var lastExport: MediaWorkspaceSelection?
+
+    func resumeExport() -> MediaWorkspaceSelection? {
+        switch lastExport?.state {
+        case .running, .completed: return lastExport
+        default:
+            lastExport = nil
+            return nil
+        }
+    }
+}
+
+/// A workspace can outlive its visible panel while its requested export runs.
+final class MediaWorkspaceSelection: ObservableObject {
+    @Published var inputURLs: [URL] = []
+    @Published var inputImageSize: CGSize?
+    @Published var outputURL: URL?
+    @Published var outputWasChosenManually = false
+    @Published var tool: MediaTool?
+    @Published var trimStart = 0.0
+    @Published var trimEnd = 0.0
+    @Published fileprivate(set) var state: MediaServiceState = .idle
+    var pendingDrop: UUID?
+    var loadedInitialInputs = false
+    var durationLoading = MediaDurationLoading()
+
+    func matches(_ result: MediaResult) -> Bool {
+        let inputs = result.imageBatchItems.isEmpty ? [result.inputURL] : result.imageBatchItems.map(\.inputURL)
+        return tool == result.tool && inputURLs == inputs
+    }
+
+    func rejectUnsupportedInput() {
+        state = .failed(.unsupported)
+    }
+}
+
 final class MediaService: ObservableObject {
     static let shared = MediaService()
 
@@ -133,45 +190,67 @@ final class MediaService: ObservableObject {
     private let queue = DispatchQueue(label: "com.vorssaint.media", qos: .userInitiated)
     private let lock = NSLock()
     private var operationID: UUID?
+    private var workspace: MediaWorkspaceSelection?
     private var token: MediaCancellationToken?
     private var activeProcess: Process?
     private var activeVisionRequest: VNRequest?
 
-    private init() {}
+    private let replacesExistingOutputs: Bool
 
-    func reset() {
-        cancel()
-        publish(.idle)
+    init(replacesExistingOutputs: Bool = true) {
+        self.replacesExistingOutputs = replacesExistingOutputs
     }
 
-    func cancel() {
+    func reset(for workspace: MediaWorkspaceSelection? = nil) {
+        stop(with: .idle, for: workspace, immediately: false)
+    }
+
+    func cancel(immediately: Bool = false, for workspace: MediaWorkspaceSelection? = nil) {
+        stop(with: .cancelled, for: workspace, immediately: immediately)
+    }
+
+    private func stop(with state: MediaServiceState, for requester: MediaWorkspaceSelection?, immediately: Bool) {
         lock.lock()
+        if let requester, requester !== workspace {
+            lock.unlock()
+            if state == .idle { requester.state = .idle }
+            return
+        }
         token?.cancel()
-        activeProcess?.terminate()
+        if let activeProcess, activeProcess.isRunning {
+            if immediately { kill(activeProcess.processIdentifier, SIGKILL) }
+            else { activeProcess.terminate() }
+        }
         activeVisionRequest?.cancel()
-        operationID = nil
+        // A queued progress update or stop must never replace a newer job.
+        let id = UUID()
+        operationID = id
+        token = nil
         activeProcess = nil
         activeVisionRequest = nil
         lock.unlock()
-        publish(.cancelled)
+        publish(state, operationID: id)
     }
 
-    func compressVideo(inputURL: URL, outputURL: URL, options: MediaVideoOptions) {
-        run(.videoCompressor) { [weak self] id, token in
+    func compressVideo(inputURL: URL, outputURL: URL, options: MediaVideoOptions,
+                       workspace: MediaWorkspaceSelection? = nil) {
+        run(.videoCompressor, workspace: workspace) { [weak self] id, token in
             try self?.compressVideoWork(inputURL: inputURL, outputURL: outputURL, options: options,
                                         operationID: id, token: token)
         }
     }
 
-    func makeGIF(inputURL: URL, outputURL: URL, options: MediaGIFOptions) {
-        run(.gifMaker) { [weak self] id, token in
+    func makeGIF(inputURL: URL, outputURL: URL, options: MediaGIFOptions,
+                 workspace: MediaWorkspaceSelection? = nil) {
+        run(.gifMaker, workspace: workspace) { [weak self] id, token in
             try self?.makeGIFWork(inputURL: inputURL, outputURL: outputURL, options: options,
                                   operationID: id, token: token)
         }
     }
 
-    func compressImage(inputURL: URL, outputURL: URL, options: MediaImageOptions) {
-        run(.imageCompressor) { [weak self] id, token in
+    func compressImage(inputURL: URL, outputURL: URL, options: MediaImageOptions,
+                       workspace: MediaWorkspaceSelection? = nil) {
+        run(.imageCompressor, workspace: workspace) { [weak self] id, token in
             try self?.processImagesWork(inputURLs: [inputURL],
                                         outputDirectory: outputURL.deletingLastPathComponent(),
                                         explicitOutputURL: outputURL,
@@ -181,8 +260,9 @@ final class MediaService: ObservableObject {
         }
     }
 
-    func processImages(inputURLs: [URL], outputDirectory: URL, options: MediaImageOptions) {
-        run(.imageCompressor) { [weak self] id, token in
+    func processImages(inputURLs: [URL], outputDirectory: URL, options: MediaImageOptions,
+                       workspace: MediaWorkspaceSelection? = nil) {
+        run(.imageCompressor, workspace: workspace) { [weak self] id, token in
             try self?.processImagesWork(inputURLs: inputURLs,
                                         outputDirectory: outputDirectory,
                                         explicitOutputURL: nil,
@@ -192,25 +272,27 @@ final class MediaService: ObservableObject {
         }
     }
 
-    func extractText(inputURL: URL, outputURL: URL?, options: MediaTextOptions) {
-        run(.textExtractor) { [weak self] id, token in
+    func extractText(inputURL: URL, outputURL: URL?, options: MediaTextOptions,
+                     workspace: MediaWorkspaceSelection? = nil) {
+        run(.textExtractor, workspace: workspace) { [weak self] id, token in
             try self?.extractTextWork(inputURL: inputURL, outputURL: outputURL, options: options,
                                       operationID: id, token: token)
         }
     }
 
-    private func run(_ tool: MediaTool,
+    private func run(_ tool: MediaTool, workspace: MediaWorkspaceSelection?,
                      _ work: @escaping (UUID, MediaCancellationToken) throws -> Void) {
         let id = UUID()
         let token = MediaCancellationToken()
         lock.lock()
-        self.token?.cancel()
-        self.activeProcess?.terminate()
-        self.activeVisionRequest?.cancel()
+        // The UI can deliver two actions before SwiftUI redraws its disabled buttons.
+        guard operationID == nil else {
+            lock.unlock()
+            return
+        }
+        self.workspace = workspace
         self.operationID = id
         self.token = token
-        self.activeProcess = nil
-        self.activeVisionRequest = nil
         lock.unlock()
         publish(.running(progress: 0, message: tool.rawValue), operationID: id)
 
@@ -295,8 +377,11 @@ final class MediaService: ObservableObject {
             "--output", stagedOutputURL.path,
             "--replace",
             "--progress",
-            "--start", String(format: "%.3f", trim.start),
-            "--duration", String(format: "%.3f", trim.duration),
+            // Deliberately not the reader's region: these are arguments for
+            // a tool that reads a decimal point, and a comma would break the
+            // trim in every country that writes numbers that way.
+            "--start", String(format: "%.3f", locale: Locale(identifier: "en_US_POSIX"), trim.start),
+            "--duration", String(format: "%.3f", locale: Locale(identifier: "en_US_POSIX"), trim.duration),
         ]
         if options.quality >= 0.82 {
             process.arguments?.append("--multiPass")
@@ -599,7 +684,8 @@ final class MediaService: ObservableObject {
                                     options: MediaImageOptions,
                                     watermarkLogo: CGImage?,
                                     token: MediaCancellationToken) throws -> PreparedImage {
-        guard let source = CGImageSourceCreateWithURL(inputURL as CFURL, nil),
+        guard let source = CGImageSourceCreateWithURL(inputURL as CFURL,
+            [kCGImageSourceShouldCache: false] as CFDictionary),
               let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else {
             throw MediaFailureBox(.unsupported)
         }
@@ -616,13 +702,7 @@ final class MediaService: ObservableObject {
                                                               resizeMode: options.resizeMode) else {
             throw MediaFailureBox(.imageTooLarge)
         }
-        let imageOptions: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceShouldCacheImmediately: true,
-            kCGImageSourceThumbnailMaxPixelSize: maxPixel,
-        ]
-        guard let sourceImage = CGImageSourceCreateThumbnailAtIndex(source, 0, imageOptions as CFDictionary) else {
+        guard let sourceImage = MediaImageProcessing.decode(source, maximumDimension: maxPixel) else {
             throw MediaFailureBox(.unsupported)
         }
         let targetSize = options.resizeMode.targetSize(
@@ -653,7 +733,7 @@ final class MediaService: ObservableObject {
             try writePDF(image: image, outputURL: outputURL,
                          quality: MediaSupport.sanitizedQuality(options.quality))
         } else {
-            let type = typeIdentifier(for: options.format)
+            let type = options.format.contentType.identifier
             guard let destination = CGImageDestinationCreateWithURL(outputURL as CFURL, type as CFString, 1, nil) else {
                 throw MediaFailureBox(.unsupported)
             }
@@ -717,12 +797,6 @@ final class MediaService: ObservableObject {
         publish(.completed(result), operationID: operationID)
     }
 
-    /// A dropped file that does not fit the selected tool: surface the same
-    /// "unsupported" message a failed run would, instead of accepting it.
-    func rejectUnsupportedInput() {
-        state = .failed(.unsupported)
-    }
-
     private func stagedOutput(inputURL: URL, outputURL: URL) throws -> URL {
         guard !MediaSupport.fileURLsReferToSameItem(inputURL, outputURL) else {
             throw MediaFailureBox(.sameOutput)
@@ -739,7 +813,8 @@ final class MediaService: ObservableObject {
         guard self.operationID == operationID, !token.isCancelled else {
             throw MediaFailureBox(.cancelled)
         }
-        try MediaSupport.installStagedOutput(stagedURL, at: outputURL)
+        try MediaSupport.installStagedOutput(stagedURL, at: outputURL,
+                                             replacingExisting: replacesExistingOutputs)
     }
 
     private func resize(_ image: CGImage, maxDimension: Int) -> CGImage? {
@@ -844,7 +919,8 @@ final class MediaService: ObservableObject {
     private func drawWatermark(_ watermark: MediaImageWatermark,
                                logo: CGImage?,
                                canvasSize: NSSize) {
-        guard watermark.isEnabled, let context = NSGraphicsContext.current else { return }
+        guard watermark.isEnabled, NSGraphicsContext.current != nil else { return }
+        let opacity = CGFloat(MediaSupport.sanitizedOpacity(watermark.opacity))
         let side = max(1, min(canvasSize.width, canvasSize.height))
         let margin = CGFloat(watermark.margin)
         let gap = max(6, side * 0.015)
@@ -867,10 +943,10 @@ final class MediaService: ObservableObject {
             let shadow = NSShadow()
             shadow.shadowBlurRadius = max(2, fontSize * 0.14)
             shadow.shadowOffset = NSSize(width: 0, height: -1)
-            shadow.shadowColor = NSColor.black.withAlphaComponent(0.45)
+            shadow.shadowColor = NSColor.black.withAlphaComponent(0.45 * opacity)
             attributedText = NSAttributedString(string: text, attributes: [
                 .font: NSFont.systemFont(ofSize: fontSize, weight: .semibold),
-                .foregroundColor: NSColor.white,
+                .foregroundColor: NSColor.white.withAlphaComponent(opacity),
                 .shadow: shadow,
             ])
             textSize = attributedText?.size() ?? .zero
@@ -888,10 +964,10 @@ final class MediaService: ObservableObject {
                 let shadow = NSShadow()
                 shadow.shadowBlurRadius = max(1, fontSize * shrink * 0.14)
                 shadow.shadowOffset = NSSize(width: 0, height: -1)
-                shadow.shadowColor = NSColor.black.withAlphaComponent(0.45)
+                shadow.shadowColor = NSColor.black.withAlphaComponent(0.45 * opacity)
                 let scaled = NSAttributedString(string: attributedText.string, attributes: [
                     .font: NSFont.systemFont(ofSize: max(8, fontSize * shrink), weight: .semibold),
-                    .foregroundColor: NSColor.white,
+                    .foregroundColor: NSColor.white.withAlphaComponent(opacity),
                     .shadow: shadow,
                 ])
                 resolvedText = scaled
@@ -905,22 +981,19 @@ final class MediaService: ObservableObject {
                                      canvasSize: canvasSize,
                                      margin: margin)
 
-        context.saveGraphicsState()
-        context.cgContext.setAlpha(CGFloat(watermark.opacity))
         var cursorX = origin.x
         if let logoImage {
             let y = origin.y + (contentHeight - logoSize.height) / 2
             logoImage.draw(in: NSRect(x: cursorX, y: y, width: logoSize.width, height: logoSize.height),
                            from: .zero,
                            operation: .sourceOver,
-                           fraction: 1)
+                           fraction: opacity)
             cursorX += logoSize.width + (resolvedText != nil ? gap : 0)
         }
         if let attributedText = resolvedText {
             let y = origin.y + (contentHeight - textSize.height) / 2
             attributedText.draw(at: NSPoint(x: cursorX, y: y))
         }
-        context.restoreGraphicsState()
     }
 
     private func watermarkOrigin(position: MediaImageWatermarkPosition,
@@ -1041,13 +1114,13 @@ final class MediaService: ObservableObject {
     private func runAsync<T>(token: MediaCancellationToken,
                              _ operation: @escaping () async throws -> T) throws -> T {
         let semaphore = DispatchSemaphore(value: 0)
-        var result: Result<T, Error>?
+        let resultBox = AsyncResultBox<T>()
 
         let task = Task {
             do {
-                result = .success(try await operation())
+                resultBox.set(.success(try await operation()))
             } catch {
-                result = .failure(error)
+                resultBox.set(.failure(error))
             }
             semaphore.signal()
         }
@@ -1059,7 +1132,7 @@ final class MediaService: ObservableObject {
             }
         }
         try checkCancellation(token)
-        guard let result else {
+        guard let result = resultBox.get() else {
             throw MediaFailureBox(.failed("Video metadata unavailable."))
         }
         return try result.get()
@@ -1098,15 +1171,6 @@ final class MediaService: ObservableObject {
         pdf.draw(encoded, in: mediaBox)
         pdf.endPDFPage()
         pdf.closePDF()
-    }
-
-    private func typeIdentifier(for format: MediaImageFormat) -> String {
-        switch format {
-        case .jpeg: return UTType.jpeg.identifier
-        case .heic: return UTType.heic.identifier
-        case .png: return UTType.png.identifier
-        case .pdf: return UTType.pdf.identifier
-        }
     }
 
     private func fileSize(_ url: URL) -> Int64 {
@@ -1153,31 +1217,24 @@ final class MediaService: ObservableObject {
         activeVisionRequest = request
     }
 
-    private func clearOperation(_ id: UUID) {
-        lock.lock()
-        if operationID == id {
-            operationID = nil
-            token = nil
-            activeProcess = nil
-            activeVisionRequest = nil
-        }
-        lock.unlock()
-    }
-
-    private func publish(_ state: MediaServiceState, operationID: UUID? = nil) {
-        DispatchQueue.main.async { [weak self] in
+    private func publish(_ state: MediaServiceState, operationID id: UUID) {
+        let deliver = { [weak self] in
             guard let self else { return }
-            if let operationID {
-                self.lock.lock()
-                let isCurrent = self.operationID == operationID
-                self.lock.unlock()
-                guard isCurrent else { return }
+            self.lock.lock()
+            guard self.operationID == id else { self.lock.unlock(); return }
+            let owner = self.workspace
+            if state.isTerminal || state == .idle {
+                self.operationID = nil
+                self.token = nil
+                self.activeProcess = nil
+                self.activeVisionRequest = nil
+                self.workspace = nil
             }
+            self.lock.unlock()
+            owner?.state = state
             self.state = state
-            if let operationID, state.isTerminal {
-                self.clearOperation(operationID)
-            }
         }
+        if Thread.isMainThread { deliver() } else { DispatchQueue.main.async(execute: deliver) }
     }
 }
 

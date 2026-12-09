@@ -6,6 +6,7 @@ import ApplicationServices
 import AVFoundation
 import Combine
 import CoreGraphics
+import EventKit
 import UserNotifications
 
 /// Central place to check, request and watch the TCC permissions the app uses.
@@ -26,6 +27,17 @@ final class Permissions: ObservableObject {
     /// Camera access for the preview mirror. The status read is free, so it
     /// rides the same refresh() moments as the rest.
     @Published private(set) var camera: CameraPermissionState = .unknown
+    private let calendarReader = CalendarPermissionReader()
+    @Published private(set) var calendarAccess: EKAuthorizationStatus?
+    @Published private(set) var requestingCalendar = false
+    @Published private(set) var calendarRequestFailed = false
+    private var calendarPermissionResolution: TimeInterval?
+
+    var keepsCalendarPrompt: Bool {
+        NotchSupport.keepsPermissionSurface(requesting: requestingCalendar,
+                                            resolvedAt: calendarPermissionResolution,
+                                            now: ProcessInfo.processInfo.systemUptime)
+    }
     /// Optional microphone access, used only while a recording that asked for
     /// it is active.
     @Published private(set) var microphone: MicrophonePermissionState = .unknown
@@ -124,6 +136,12 @@ final class Permissions: ObservableObject {
         refreshActivePermissions()
         refreshNotificationPermission()
         refreshCameraPermission()
+        if !requestingCalendar {
+            calendarReader.refresh { [weak self] status in
+                guard let self, !self.requestingCalendar, self.calendarAccess != status else { return }
+                self.calendarAccess = status
+            }
+        }
         refreshMicrophonePermission()
         // Checking Full Disk Access means asking the system about protected
         // folders, and every refused answer costs time. Doing that where the
@@ -266,15 +284,23 @@ final class Permissions: ObservableObject {
     /// user's own entries with no privilege, and is the command Apple
     /// documents for the purpose.
     func startOver(_ kind: PermissionKind) {
-        guard kind == .accessibility || kind == .screenRecording,
-              let bundleID = Bundle.main.bundleIdentifier else { return }
+        guard kind == .accessibility || kind == .screenRecording else { return }
         let service = kind == .accessibility ? "Accessibility" : "ScreenCapture"
+        let ids = PermissionTCCReset.bundleIDs(
+            current: Bundle.main.bundleIdentifier,
+            isPersonalFork: AppInfo.isPersonalFork,
+            officialInstalled: PermissionTCCReset.officialVorssaintIsInstalled)
+        guard !ids.isEmpty else { return }
         // Off the main thread through the bounded runner, like
         // `SelfUninstall.resetTCC`: a stuck tccutil must not hang the UI. The
         // hop back also lets the button's click finish before the card that
-        // holds the button is rebuilt by the new request.
+        // holds the button is rebuilt by the new request. Legacy fork ids
+        // are cleared too, or Settings keeps a Vorssaint switch that is on
+        // while this process still has no grant.
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            _ = Shell.run("/usr/bin/tccutil", ["reset", service, bundleID])
+            for id in ids {
+                _ = Shell.run("/usr/bin/tccutil", ["reset", service, id])
+            }
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.refreshActivePermissions()
@@ -332,8 +358,32 @@ final class Permissions: ObservableObject {
         }
     }
 
-    /// Shows the system camera prompt on first use; afterwards the state can
-    /// only change in System Settings.
+    /// Reading calendar events requires full access even though the app never writes them.
+    func requestCalendar() {
+        guard !requestingCalendar else { return }
+        requestingCalendar = true
+        calendarRequestFailed = false
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let store = EKEventStore()
+            store.requestFullAccessToEvents { [weak self, store] _, error in
+                _ = store
+                DispatchQueue.main.async { [weak self] in
+                    self?.calendarReader.refresh { [weak self] status in
+                        guard let self else { return }
+                        self.calendarPermissionResolution = ProcessInfo.processInfo.systemUptime
+                        self.calendarRequestFailed = NotchCalendarSupport.requestFailed(status: status, hasError: error != nil)
+                        self.calendarAccess = status
+                        self.requestingCalendar = false
+                    }
+                }
+            }
+        }
+    }
+
+    func openCalendarSettings() {
+        open(pane: "Privacy_Calendars")
+    }
+
     func requestCamera() {
         AVCaptureDevice.requestAccess(for: .video) { [weak self] _ in
             DispatchQueue.main.async { self?.refresh() }
@@ -390,7 +440,6 @@ final class Permissions: ObservableObject {
 
     enum AutomationTarget: String, CaseIterable {
         case finder = "com.apple.finder"
-        case terminal = "com.apple.Terminal"
     }
 
     enum AutomationStatus {

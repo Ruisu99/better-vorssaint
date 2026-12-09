@@ -9,10 +9,42 @@ private enum SwitcherIconStyle {
     static let tile = Color.primary.opacity(0.045)
     static let tileSelected = Color.accentColor.opacity(0.15)
     static let stroke = Color.primary.opacity(0.12)
+    /// The search chip is the one control that floats over whatever is behind
+    /// the panel, so its edge cannot borrow the panel hairline: at 12% it
+    /// dissolved into a white document and the chip read as clipped (#3508).
+    static let searchChipStroke = Color.primary.opacity(0.26)
     static let text = Color.primary
     static let secondaryText = Color.secondary
     static let tertiaryText = Color.secondary.opacity(0.72)
     static let thumbnailBackground = Color.primary.opacity(0.055)
+}
+
+/// A panel of the icon row. Those panels float on the desktop on their own
+/// instead of sitting inside one backdrop like the window grid, so each one
+/// draws its own: Liquid Glass when the app's setting asks for it, the solid
+/// surface otherwise.
+private struct SwitcherIconRowSurface: View {
+    let cornerRadius: CGFloat
+    let fill: Color
+    var stroke: Color = SwitcherIconStyle.stroke
+    var contrast: HUDBackdrop.Contrast = .standard
+
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @AppStorage(DefaultsKey.liquidGlassEnabled) private var liquidGlassEnabled = false
+
+    var body: some View {
+        if HUDBackdrop.drawsLiquidGlass(enabled: liquidGlassEnabled, reduceTransparency: reduceTransparency) {
+            // The backdrop draws its own edge.
+            HUDBackdrop(cornerRadius: cornerRadius, contrast: contrast)
+        } else {
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .fill(fill)
+                .overlay(
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                        .strokeBorder(stroke, lineWidth: 1)
+                )
+        }
+    }
 }
 
 private struct SwitcherHiddenAppBadge: ViewModifier {
@@ -41,13 +73,16 @@ private extension View {
 }
 
 /// Content of the switcher panel: a grid of large window cards with live
-/// thumbnails, hover/keyboard selection and a springy highlight.
+/// thumbnails, hover/keyboard selection and an optional springy highlight.
 struct SwitcherView: View {
     @EnvironmentObject private var switcher: AppSwitcher
     @ObservedObject private var l10n = L10n.shared
+    @AppStorage(DefaultsKey.minimalWindowPreviews) private var minimalPreviews = false
     @AppStorage(DefaultsKey.switcherIconRowMode) private var iconRowMode = false
     @AppStorage(DefaultsKey.switcherSimpleMode) private var simpleMode = false
+    @AppStorage(DefaultsKey.switcherInstantSelection) private var instantSelection = false
     @AppStorage(DefaultsKey.switcherMergeTabs) private var mergeWindowsByApp = false
+    @AppStorage(DefaultsKey.switcherCurrentSpaceOnly) private var currentSpaceOnly = false
     @AppStorage(DefaultsKey.switcherShowShortcutHints) private var showsShortcutHints = true
     @AppStorage(DefaultsKey.switcherShortcut) private var switcherShortcutStorage = GlobalShortcut.switcherDefault.storageValue
     @AppStorage(DefaultsKey.switcherWindowShortcut) private var switcherWindowShortcutStorage = GlobalShortcut.switcherWindowDefault.storageValue
@@ -71,6 +106,7 @@ struct SwitcherView: View {
             }
         }
         .padding(SwitcherGrid.padding)
+        .padding(.top, switcher.searchTopInset)
         .background(HUDBackdrop(cornerRadius: 24))
         .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
         .overlay(alignment: .topTrailing) {
@@ -78,7 +114,7 @@ struct SwitcherView: View {
         }
         .overlay(
             RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.12), lineWidth: 1)
+                .strokeBorder(minimalPreviews ? Color.clear : SwitcherIconStyle.stroke, lineWidth: 1)
         )
     }
 
@@ -110,9 +146,13 @@ struct SwitcherView: View {
 
     private var iconRowPanel: some View {
         iconRowSwitcher
+            .padding(.top, switcher.searchTopInset)
+            // The header is reserved above the panel, so it has to stay at the
+            // top edge: a centred frame let content that measured taller than
+            // its computed layout ride up over the chip (#3508).
             .frame(width: iconRowPanelSize.width,
-                   height: iconRowPanelSize.height,
-                   alignment: .center)
+                   height: iconRowPanelSize.height + switcher.searchTopInset,
+                   alignment: .top)
             .overlay(alignment: .topTrailing) {
                 searchChip
             }
@@ -121,27 +161,68 @@ struct SwitcherView: View {
     @ViewBuilder
     private var searchChip: some View {
         if !switcher.searchQuery.isEmpty || switcher.isSearchPinned {
-            HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 10, weight: .bold))
-                Text(switcher.searchQuery.isEmpty ? l10n.s.switcherSearchPin : switcher.searchQuery)
-                    .font(.system(size: 11, weight: .semibold))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .frame(maxWidth: 180)
-                Text("\(switcher.windows.count)/\(switcher.totalWindowCount)")
-                    .font(.system(size: 10, weight: .medium, design: .monospaced))
-                    .foregroundStyle(.secondary)
-            }
-            .foregroundStyle(.primary)
-            .padding(.horizontal, 9)
-            .padding(.vertical, 6)
-            .background(
-                Capsule(style: .continuous)
-                    .fill(Color.black.opacity(0.42))
-            )
-            .padding(12)
+            let placement = searchChipPlacement
+            searchChipLabel
+                // The label never grows past the surface it lines up with, so
+                // a long query cannot hang off the side the chip moved to.
+                .frame(maxWidth: placement.maxWidth, alignment: .trailing)
+                .padding(.top, SwitcherSearchLayout.edgeInset)
+                .padding(.trailing, placement.trailingInset)
         }
+    }
+
+    private var searchChipLabel: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 10, weight: .bold))
+                .fixedSize()
+            Text(switcher.searchQuery.isEmpty ? l10n.s.switcherSearchPin : switcher.searchQuery)
+                .font(.system(size: 11, weight: .semibold))
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .frame(minWidth: 0, maxWidth: 180)
+            Text("\(switcher.windows.count)/\(switcher.totalWindowCount)")
+                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                .fixedSize()
+        }
+        .foregroundStyle(.primary)
+        .padding(.horizontal, 9)
+        .frame(height: SwitcherSearchLayout.chipHeight)
+        .background(
+            SwitcherIconRowSurface(cornerRadius: SwitcherSearchLayout.chipHeight / 2,
+                                   fill: SwitcherIconStyle.surfaceRaised,
+                                   contrast: .high)
+                // The shadow belongs to the pill, not to the label: it is
+                // what lifts an opaque chip off a white document.
+                .shadow(color: Color.black.opacity(0.20), radius: 6, x: 0, y: 2)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: SwitcherSearchLayout.chipHeight / 2, style: .continuous)
+                .strokeBorder(SwitcherIconStyle.searchChipStroke, lineWidth: 1)
+        )
+    }
+
+    /// Where the chip stops. The grid draws a backdrop around the header, so
+    /// its chip keeps the edge inset. The icon-row panel is transparent: its
+    /// visible edge is the surface above the row, and the preview surface
+    /// follows the selected app, so a single card beside a long row sits near
+    /// the leading side and a chip anchored to the trailing corner floated
+    /// away from it (#3508).
+    private var searchChipPlacement: (trailingInset: CGFloat, maxWidth: CGFloat) {
+        guard SwitcherSupport.usesIconRowLayout(iconRowMode: iconRowMode,
+                                                simpleMode: simpleMode),
+              !switcher.windows.isEmpty else {
+            return (SwitcherSearchLayout.edgeInset, .infinity)
+        }
+        // Without a preview card there is nothing for the chip to follow: the
+        // simple panels keep the panel's padding.
+        guard !simpleMode else { return (SwitcherIconRowLayout.padding, .infinity) }
+        let cardWidth = switcher.iconRowLayout.previewSurfaceWidth
+        return (SwitcherSearchLayout.iconRowTrailingInset(
+                    panelWidth: iconRowPanelSize.width,
+                    placement: selectedPreviewPlacement,
+                    previewSurfaceWidth: cardWidth),
+                cardWidth)
     }
 
     private var cardGrid: some View {
@@ -157,6 +238,7 @@ struct SwitcherView: View {
                         WindowCard(window: window,
                                    preview: window.previewWindowID.flatMap { switcher.previews[$0] },
                                    isSelected: index == switcher.selectedIndex,
+                                   animatesSelection: !instantSelection,
                                    onCommit: {
                                        switcher.select(index: index)
                                        switcher.commitSession()
@@ -176,9 +258,15 @@ struct SwitcherView: View {
                 }
             }
             .scrollDisabled(switcher.grid.rows <= switcher.grid.visibleRows)
+            // Like the wrapped icon rows: a reverse start selects the last card
+            // before the grid exists, so reveal it on appear too.
+            .onAppear {
+                guard switcher.windows.indices.contains(switcher.selectedIndex) else { return }
+                proxy.scrollTo(switcher.windows[switcher.selectedIndex].id, anchor: nil)
+            }
             .onChange(of: switcher.selectedIndex) { _, newIndex in
                 guard switcher.windows.indices.contains(newIndex) else { return }
-                withAnimation(.easeOut(duration: 0.15)) {
+                withAnimation(instantSelection ? nil : .easeOut(duration: 0.15)) {
                     proxy.scrollTo(switcher.windows[newIndex].id, anchor: nil)
                 }
             }
@@ -224,13 +312,16 @@ struct SwitcherView: View {
         let windowShortcut = GlobalShortcut(storageValue: switcherWindowShortcutStorage) ?? .switcherWindowDefault
         let hints = SwitcherSupport.shortcutHints(for: shortcut, windowShortcut: windowShortcut)
         return HStack(spacing: 12) {
-            if usesWindowRow {
+            if switcher.sessionScope == .allWindows {
+                shortcutHint(label: FeatureStrings.switcherShortcuts(l10n.language).allWindows,
+                             value: (switcher.sessionShortcut ?? GlobalShortcutRole.switcherAllWindows.savedShortcut).displayString)
+            } else if usesWindowRow {
                 shortcutHint(label: l10n.s.switcherShortcutHintWindows, value: hints.apps)
             } else {
                 shortcutHint(label: l10n.s.switcherShortcutHintApps, value: hints.apps)
                 Divider()
                     .frame(height: 16)
-                    .overlay(Color.white.opacity(0.18))
+                    .overlay(Color.primary.opacity(0.18))
                 shortcutHint(label: l10n.s.switcherShortcutHintWindows, value: hints.windows)
             }
         }
@@ -238,12 +329,8 @@ struct SwitcherView: View {
         .frame(width: min(SwitcherIconRowLayout.hintBarWidth, iconRowContentWidth),
                height: SwitcherIconRowLayout.hintHeight)
         .background(
-            Capsule(style: .continuous)
-                .fill(SwitcherIconStyle.surfaceRaised)
-        )
-        .overlay(
-            Capsule(style: .continuous)
-                .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
+            SwitcherIconRowSurface(cornerRadius: SwitcherIconRowLayout.hintHeight / 2,
+                                   fill: SwitcherIconStyle.surfaceRaised)
         )
     }
 
@@ -280,11 +367,14 @@ struct SwitcherView: View {
                                 .foregroundStyle(SwitcherIconStyle.text)
                                 .lineLimit(1)
                                 .truncationMode(.tail)
-                            Text(selected.windowLabel(noOpenWindow: l10n.s.switcherNoOpenWindow))
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(SwitcherIconStyle.secondaryText)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
+                            if let detail = selected.windowDetail(
+                                noOpenWindow: l10n.s.switcherNoOpenWindow) {
+                                Text(detail)
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(SwitcherIconStyle.secondaryText)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
                         }
                         Spacer(minLength: 0)
                         Text("\(appWindows.count)")
@@ -302,6 +392,7 @@ struct SwitcherView: View {
                                     SwitcherWindowPreviewTile(window: window,
                                                               preview: window.previewWindowID.flatMap { switcher.previews[$0] },
                                                               isSelected: index == switcher.selectedIndex,
+                                                              instantSelection: instantSelection,
                                                               onCommit: {
                                                                   switcher.select(index: index)
                                                                   switcher.commitSession()
@@ -321,13 +412,19 @@ struct SwitcherView: View {
                                 }
                             .frame(height: SwitcherIconRowLayout.previewCardHeight, alignment: .center)
                         }
-                        .scrollDisabled(appWindows.count <= Int(switcher.iconRowLayout.previewContentWidth / SwitcherIconRowLayout.previewCardWidth))
+                        .scrollDisabled(switcher.iconRowLayout.previewFitsWithoutScrolling(cardCount: appWindows.count))
                         .frame(width: switcher.iconRowLayout.previewContentWidth,
                                height: SwitcherIconRowLayout.previewCardHeight)
-                        .onChange(of: switcher.selectedIndex) { _, newIndex in
-                            guard switcher.windows.indices.contains(newIndex) else { return }
-                            withAnimation(.easeOut(duration: 0.15)) {
-                                proxy.scrollTo(switcher.windows[newIndex].id, anchor: .center)
+                        .onAppear { revealSelection(in: proxy, animated: false) }
+                        .onChange(of: switcher.selectedIndex) { _, _ in
+                            revealSelection(in: proxy, animated: true)
+                        }
+                        .onChange(of: appWindows.map(\.element.id)) { _, _ in
+                            revealSelection(in: proxy, animated: true)
+                        }
+                        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { _ in
+                            DispatchQueue.main.async {
+                                revealSelection(in: proxy, animated: false)
                             }
                         }
                     }
@@ -336,12 +433,9 @@ struct SwitcherView: View {
                 .frame(width: switcher.iconRowLayout.previewSurfaceWidth,
                        height: SwitcherIconRowLayout.previewHeight)
                 .background(
-                    RoundedRectangle(cornerRadius: 18, style: .continuous)
-                        .fill(SwitcherIconStyle.surfaceRaised)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 18, style: .continuous)
-                        .strokeBorder(SwitcherIconStyle.stroke, lineWidth: 1)
+                    SwitcherIconRowSurface(cornerRadius: 18,
+                                           fill: SwitcherIconStyle.surfaceRaised,
+                                           stroke: minimalPreviews ? Color.clear : SwitcherIconStyle.stroke)
                 )
                 .shadow(color: Color.black.opacity(0.24), radius: 10, x: 0, y: 5)
                 .offset(x: placement.leading)
@@ -374,11 +468,14 @@ struct SwitcherView: View {
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
                         .background(Capsule(style: .continuous).fill(SwitcherIconStyle.tile))
-                    Text(selected.windowLabel(noOpenWindow: l10n.s.switcherNoOpenWindow))
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(SwitcherIconStyle.secondaryText)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
+                    if let detail = selected.windowDetail(
+                        noOpenWindow: l10n.s.switcherNoOpenWindow) {
+                        Text(detail)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(SwitcherIconStyle.secondaryText)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
                     Spacer(minLength: 0)
                 }
 
@@ -406,10 +503,16 @@ struct SwitcherView: View {
                         }
                         .padding(.horizontal, SwitcherIconRowLayout.simpleTitleScrollPadding)
                     }
-                    .onChange(of: switcher.selectedIndex) { _, newIndex in
-                        guard switcher.windows.indices.contains(newIndex) else { return }
-                        withAnimation(.easeOut(duration: 0.15)) {
-                            proxy.scrollTo(switcher.windows[newIndex].id, anchor: .center)
+                    .onAppear { revealSelection(in: proxy, animated: false) }
+                    .onChange(of: switcher.selectedIndex) { _, _ in
+                        revealSelection(in: proxy, animated: true)
+                    }
+                    .onChange(of: appWindows.map(\.element.id)) { _, _ in
+                        revealSelection(in: proxy, animated: true)
+                    }
+                    .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { _ in
+                        DispatchQueue.main.async {
+                            revealSelection(in: proxy, animated: false)
                         }
                     }
                 }
@@ -420,12 +523,7 @@ struct SwitcherView: View {
                    height: SwitcherIconRowLayout.simpleTitleHeight,
                    alignment: .leading)
             .background(
-                RoundedRectangle(cornerRadius: 15, style: .continuous)
-                    .fill(SwitcherIconStyle.surfaceRaised)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 15, style: .continuous)
-                    .strokeBorder(SwitcherIconStyle.stroke, lineWidth: 1)
+                SwitcherIconRowSurface(cornerRadius: 15, fill: SwitcherIconStyle.surfaceRaised)
             )
             .shadow(color: Color.black.opacity(0.18), radius: 8, x: 0, y: 4)
         }
@@ -435,16 +533,11 @@ struct SwitcherView: View {
         iconRow
             .padding(.horizontal, SwitcherIconRowLayout.rowHorizontalPadding)
             .background(
-                RoundedRectangle(cornerRadius: 22, style: .continuous)
-                    .fill(SwitcherIconStyle.surface)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 22, style: .continuous)
-                    .strokeBorder(SwitcherIconStyle.stroke, lineWidth: 1)
+                SwitcherIconRowSurface(cornerRadius: 22, fill: SwitcherIconStyle.surface)
             )
             .shadow(color: Color.black.opacity(0.22), radius: 10, x: 0, y: 5)
             .frame(width: switcher.iconRowLayout.appRowSurfaceWidth,
-                   height: SwitcherIconRowLayout.rowHeight)
+                   height: switcher.iconRowLayout.iconAreaHeight)
     }
 
     @ViewBuilder
@@ -458,21 +551,38 @@ struct SwitcherView: View {
 
     private var appIconRow: some View {
         let groups = appGroups
+        let dividerPIDs = SwitcherSupport.windowlessAppDividerPIDs(items: switcher.windows)
         return overflowingIconRow(
             itemCount: groups.count,
             tileWidth: SwitcherIconRowLayout.appTileWidth
         ) {
-            ForEach(groups) { group in
+            ForEach(Array(groups.enumerated()), id: \.element.id) { position, group in
                 let index = group.representativeIndex
                 let window = switcher.windows[index]
                 SwitcherIconTile(window: window,
                                  windowCount: group.windowCount,
                                  showsWindowTitle: false,
                                  isSelected: group.pid == selectedWindow?.pid,
+                                 animatesSelection: !instantSelection,
                                  onCommit: {
                                      switcher.select(index: index)
                                      switcher.commitSession()
                                  })
+                    .overlay(alignment: .leading) {
+                        // A wrapped row's first icon has no gap to its left
+                        // to draw in; the divider would land outside the grid.
+                        if dividerPIDs.contains(group.pid),
+                           position % switcher.iconRowLayout.columns != 0 || !switcher.iconRowLayout.isWrapped {
+                            Rectangle()
+                                .fill(Color(nsColor: .separatorColor))
+                                .frame(width: 1, height: SwitcherIconRowLayout.iconSize)
+                                // Occupy the existing gap so scrolling and hit targets stay aligned.
+                                .offset(x: -(SwitcherIconRowLayout.spacing + 1) / 2)
+                                .allowsHitTesting(false)
+                                .accessibilityHidden(true)
+                        }
+                    }
+                    .id(group.pid)
                     .onHover { hovering in
                         if hovering {
                             switcher.hoverSelectIconRow(index: index)
@@ -495,11 +605,13 @@ struct SwitcherView: View {
                     windowCount: 1,
                     showsWindowTitle: true,
                     isSelected: index == switcher.selectedIndex,
+                    animatesSelection: !instantSelection,
                     onCommit: {
                         switcher.select(index: index)
                         switcher.commitSession()
                     }
                 )
+                .id(window.id)
                 .onHover { hovering in
                     if hovering {
                         switcher.hoverSelectIconRow(index: index)
@@ -511,16 +623,81 @@ struct SwitcherView: View {
         }
     }
 
+    @ViewBuilder
     private func overflowingIconRow<Content: View>(itemCount: Int,
                                                    tileWidth: CGFloat,
                                                    @ViewBuilder content: () -> Content) -> some View {
+        if switcher.iconRowLayout.isWrapped {
+            wrappedIconRows(tileWidth: tileWidth, content: content)
+        } else {
+            singleIconRow(itemCount: itemCount, tileWidth: tileWidth, content: content)
+        }
+    }
+
+    /// The icons wrapped at the user's column cap. Rows past what the screen
+    /// holds scroll, following the selection like the card grid does.
+    private func wrappedIconRows<Content: View>(tileWidth: CGFloat,
+                                                @ViewBuilder content: () -> Content) -> some View {
+        let layout = switcher.iconRowLayout
+        let tiles = content()
+        return ScrollViewReader { proxy in
+            ScrollView(.vertical, showsIndicators: false) {
+                LazyVGrid(
+                    columns: Array(repeating: GridItem(.fixed(tileWidth),
+                                                       spacing: SwitcherIconRowLayout.spacing),
+                                   count: layout.columns),
+                    spacing: 0
+                ) {
+                    tiles
+                        .frame(height: SwitcherIconRowLayout.rowHeight)
+                }
+            }
+            .scrollDisabled(layout.rows <= layout.visibleRows)
+            // The reverse shortcut opens on the last item, which is selected
+            // before this view exists, so no change fires to reveal it.
+            .onAppear { revealSelectedIcon(in: proxy, animated: false) }
+            // Follow the selected icon rather than the index: a search can keep
+            // the index while the item under it, and so its row, changes.
+            .onChange(of: selectedIconScrollID) { _, _ in
+                revealSelectedIcon(in: proxy, animated: true)
+            }
+            .onChange(of: layout.rows) { _, _ in
+                revealSelectedIcon(in: proxy, animated: false)
+            }
+        }
+        .frame(width: layout.appRowContentWidth, height: layout.iconAreaHeight)
+        .contentShape(Rectangle())
+    }
+
+    private var selectedIconScrollID: AnyHashable? {
+        SwitcherSupport.iconRowScrollID(items: switcher.windows,
+                                        selectedIndex: switcher.selectedIndex,
+                                        windowRow: usesWindowRow)
+    }
+
+    /// Same guard as `revealSelection`: before macOS 26 an animated scroll can
+    /// be dropped during fast navigation, so those versions scroll at once.
+    private func revealSelectedIcon(in proxy: ScrollViewProxy, animated: Bool) {
+        guard let id = selectedIconScrollID else { return }
+        guard animated, !instantSelection, #available(macOS 26, *) else {
+            proxy.scrollTo(id, anchor: nil)
+            return
+        }
+        withAnimation(.easeOut(duration: 0.15)) {
+            proxy.scrollTo(id, anchor: nil)
+        }
+    }
+
+    private func singleIconRow<Content: View>(itemCount: Int,
+                                              tileWidth: CGFloat,
+                                              @ViewBuilder content: () -> Content) -> some View {
         let overflow = itemCount > switcher.iconRowLayout.visibleIconCount
         return HStack(alignment: .center, spacing: SwitcherIconRowLayout.spacing) {
             content()
         }
         .frame(height: SwitcherIconRowLayout.rowHeight, alignment: .center)
         .offset(x: overflow ? iconRowOverflowOffset(tileWidth: tileWidth) : 0)
-        .animation(.easeOut(duration: SwitcherSupport.iconRowEdgeHoverAnimationDuration),
+        .animation(instantSelection ? nil : .easeOut(duration: SwitcherSupport.iconRowEdgeHoverAnimationDuration),
                    value: switcher.iconRowFirstVisibleIndex)
         .frame(width: switcher.iconRowLayout.appRowContentWidth,
                height: SwitcherIconRowLayout.rowHeight,
@@ -539,13 +716,32 @@ struct SwitcherView: View {
         return switcher.windows[switcher.selectedIndex]
     }
 
+    /// A search can resize the strip without moving the selection, and closing
+    /// a window can replace the selected item at the same index. Reveal after
+    /// the viewport's actual geometry changes, allowing its native scroll view
+    /// to finish resizing before the queued reveal reads the current selection.
+    /// Resize corrections are unanimated. SwiftUI before macOS 26 can also drop
+    /// animated reveals during rapid navigation, so use immediate scrolling there.
+    private func revealSelection(in proxy: ScrollViewProxy, animated: Bool) {
+        let index = switcher.selectedIndex
+        guard switcher.windows.indices.contains(index) else { return }
+        let id = switcher.windows[index].id
+        guard animated, !instantSelection, #available(macOS 26, *) else {
+            proxy.scrollTo(id, anchor: .center)
+            return
+        }
+        withAnimation(.easeOut(duration: 0.15)) {
+            proxy.scrollTo(id, anchor: .center)
+        }
+    }
+
     private var selectedAppWindows: [(offset: Int, element: SwitcherItem)] {
         guard let selectedWindow else { return [] }
         return Array(switcher.windows.enumerated()).filter { $0.element.pid == selectedWindow.pid }
     }
 
     private var appGroups: [SwitcherAppGroup] {
-        SwitcherSupport.appGroups(items: switcher.windows)
+        SwitcherSupport.appGroups(items: switcher.windows, currentSpaceOnly: currentSpaceOnly)
     }
 
     private var iconRowContentWidth: CGFloat {
@@ -566,7 +762,8 @@ struct SwitcherView: View {
             appRowContentWidth: switcher.iconRowLayout.appRowContentWidth,
             appRowSurfaceWidth: switcher.iconRowLayout.appRowSurfaceWidth,
             previewContentWidth: switcher.iconRowLayout.previewContentWidth,
-            previewSurfaceWidth: switcher.iconRowLayout.previewSurfaceWidth
+            previewSurfaceWidth: switcher.iconRowLayout.previewSurfaceWidth,
+            columns: switcher.iconRowLayout.isWrapped ? switcher.iconRowLayout.columns : nil
         )
     }
 }
@@ -621,6 +818,7 @@ private struct SwitcherIconTile: View {
     let windowCount: Int
     let showsWindowTitle: Bool
     let isSelected: Bool
+    let animatesSelection: Bool
     let onCommit: () -> Void
 
     @ObservedObject private var l10n = L10n.shared
@@ -705,7 +903,8 @@ private struct SwitcherIconTile: View {
         .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         .onTapGesture(perform: onCommit)
         .scaleEffect(isSelected ? 1 : 0.96)
-        .animation(.spring(response: 0.24, dampingFraction: 0.82), value: isSelected)
+        .animation(animatesSelection ? .spring(response: 0.24, dampingFraction: 0.82) : nil,
+                   value: isSelected)
         .accessibilityLabel(spokenLabel)
     }
 }
@@ -714,10 +913,12 @@ private struct SwitcherWindowPreviewTile: View {
     let window: SwitcherItem
     let preview: CGImage?
     let isSelected: Bool
+    let instantSelection: Bool
     let onCommit: () -> Void
     let onClose: () -> Void
 
     @ObservedObject private var l10n = L10n.shared
+    @AppStorage(DefaultsKey.minimalWindowPreviews) private var minimalPreviews = false
     @State private var isHovering = false
     @State private var isCloseHovering = false
     @State private var suppressNextCommit = false
@@ -727,14 +928,14 @@ private struct SwitcherWindowPreviewTile: View {
     }
 
     private var showsCloseButton: Bool {
-        isHovering && window.windowID != nil
+        !minimalPreviews && isHovering && window.windowID != nil
     }
 
     var body: some View {
         VStack(spacing: 6) {
             ZStack {
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(SwitcherIconStyle.thumbnailBackground)
+                    .fill(minimalPreviews ? Color.clear : SwitcherIconStyle.thumbnailBackground)
 
                 if let preview {
                     Image(decorative: preview, scale: 2)
@@ -757,7 +958,7 @@ private struct SwitcherWindowPreviewTile: View {
                         .switcherHiddenAppBadge(window.isAppHidden, size: 20)
                 }
 
-                if hasStatusBadges {
+                if !minimalPreviews && hasStatusBadges {
                     VStack {
                         Spacer()
                         HStack(spacing: 5) {
@@ -778,25 +979,30 @@ private struct SwitcherWindowPreviewTile: View {
                 }
             }
             .frame(width: SwitcherIconRowLayout.previewCardWidth - 16,
-                   height: SwitcherIconRowLayout.previewCardHeight - 38)
+                   height: SwitcherIconRowLayout.previewCardHeight - (minimalPreviews ? 16 : 38))
 
-            Text(window.windowLabel(noOpenWindow: l10n.s.switcherNoOpenWindow))
-                .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
-                .foregroundStyle(isSelected ? SwitcherIconStyle.text : SwitcherIconStyle.secondaryText)
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .frame(maxWidth: SwitcherIconRowLayout.previewCardWidth - 20)
+            // The header above already names the app. A window with no name of
+            // its own would only say it again under its own thumbnail, and two
+            // such windows would say it twice, which tells nobody anything.
+            if !minimalPreviews, let detail = window.windowDetail(noOpenWindow: l10n.s.switcherNoOpenWindow) {
+                Text(detail)
+                    .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
+                    .foregroundStyle(isSelected ? SwitcherIconStyle.text : SwitcherIconStyle.secondaryText)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .frame(maxWidth: SwitcherIconRowLayout.previewCardWidth - 20)
+            }
         }
         .padding(8)
         .frame(width: SwitcherIconRowLayout.previewCardWidth,
                height: SwitcherIconRowLayout.previewCardHeight)
         .background(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(isSelected ? SwitcherIconStyle.tileSelected : SwitcherIconStyle.tile)
+                .fill(isSelected ? SwitcherIconStyle.tileSelected : (minimalPreviews ? Color.clear : SwitcherIconStyle.tile))
         )
         .overlay(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(isSelected ? Color.accentColor.opacity(0.9) : SwitcherIconStyle.stroke,
+                .strokeBorder(isSelected ? Color.accentColor.opacity(0.9) : (minimalPreviews ? Color.clear : SwitcherIconStyle.stroke),
                               lineWidth: isSelected ? 1.25 : 1)
         )
         .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -805,7 +1011,7 @@ private struct SwitcherWindowPreviewTile: View {
             onCommit()
         }
         .onHover { isHovering = $0 }
-        .animation(.easeOut(duration: 0.12), value: showsCloseButton)
+        .animation(instantSelection ? nil : .easeOut(duration: 0.12), value: showsCloseButton)
         .accessibilityLabel(window.spokenLabel(noOpenWindow: l10n.s.switcherNoOpenWindow,
                                                hiddenApp: l10n.s.panelHiddenItem,
                                                otherDesktop: l10n.s.switcherOtherDesktop))
@@ -865,16 +1071,18 @@ private struct WindowCard: View {
     let window: SwitcherItem
     let preview: CGImage?
     let isSelected: Bool
+    let animatesSelection: Bool
     let onCommit: () -> Void
     let onClose: () -> Void
 
     @ObservedObject private var l10n = L10n.shared
+    @AppStorage(DefaultsKey.minimalWindowPreviews) private var minimalPreviews = false
     @State private var isHovering = false
     @State private var isCloseHovering = false
     @State private var suppressNextCommit = false
 
     private var showsCloseButton: Bool {
-        isHovering && window.windowID != nil
+        !minimalPreviews && isHovering && window.windowID != nil
     }
 
     private var hasStatusBadges: Bool {
@@ -899,7 +1107,7 @@ private struct WindowCard: View {
         VStack(spacing: SwitcherGridCard.titleSpacing) {
             ZStack {
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(Color.white.opacity(0.06))
+                    .fill(minimalPreviews ? Color.clear : Color.white.opacity(0.06))
 
                 if let preview {
                     Image(decorative: preview, scale: 2)
@@ -915,12 +1123,12 @@ private struct WindowCard: View {
                         .aspectRatio(contentMode: .fit)
                         .frame(width: SwitcherGridCard.fallbackIconSize,
                                height: SwitcherGridCard.fallbackIconSize)
-                        .switcherHiddenAppBadge(window.isAppHidden, size: 22 * PreviewSizing.scale)
+                        .switcherHiddenAppBadge(window.isAppHidden, size: 22 * PreviewSizing.switcherScale)
                 }
 
                 // One row along the bottom of the thumbnail: the app on the
                 // left, the window's state on the right, sharing a baseline.
-                if showsAppBadge || hasStatusBadges {
+                if !minimalPreviews && (showsAppBadge || hasStatusBadges) {
                     VStack(spacing: 0) {
                         Spacer(minLength: 0)
                         HStack(alignment: .bottom, spacing: 8) {
@@ -954,24 +1162,28 @@ private struct WindowCard: View {
                 }
             }
             .frame(width: SwitcherGridCard.thumbnailWidth,
-                   height: SwitcherGridCard.thumbnailHeight)
+                   height: SwitcherGridCard.thumbnailHeight
+                       + (minimalPreviews ? SwitcherGridCard.titleSpacing + SwitcherGridCard.titleHeight : 0))
 
-            VStack(spacing: 2) {
-                ScrollingTitle(text: window.displayTitle,
-                               weight: isSelected ? .semibold : .regular,
-                               width: SwitcherGridCard.titleWidth,
-                               scrolls: isHovering)
-                    .foregroundStyle(isSelected ? .primary : .secondary)
-                if let subtitle = window.displaySubtitle {
-                    Text(subtitle)
-                        .font(.system(size: 10.5, weight: .medium))
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .foregroundStyle(.tertiary)
+            if !minimalPreviews {
+                VStack(spacing: 2) {
+                    ScrollingTitle(text: window.displayTitle,
+                                   weight: isSelected ? .semibold : .regular,
+                                   width: SwitcherGridCard.titleWidth,
+                                   alignment: .center,
+                                   scrolls: isHovering)
+                        .foregroundStyle(isSelected ? .primary : .secondary)
+                    if let subtitle = window.displaySubtitle {
+                        Text(subtitle)
+                            .font(.system(size: 10.5, weight: .medium))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .foregroundStyle(.tertiary)
+                    }
                 }
-            }
-            .frame(height: SwitcherGridCard.titleHeight, alignment: .top)
+                .frame(height: SwitcherGridCard.titleHeight, alignment: .top)
                 .frame(maxWidth: SwitcherGridCard.titleWidth)
+            }
         }
         .padding(SwitcherGridCard.padding)
         .frame(width: SwitcherGridCard.width, height: SwitcherGridCard.height)
@@ -990,8 +1202,8 @@ private struct WindowCard: View {
         }
         .onHover { isHovering = $0 }
         .scaleEffect(isSelected ? 1.0 : 0.97)
-        .animation(.spring(response: 0.25, dampingFraction: 0.8), value: isSelected)
-        .animation(.easeOut(duration: 0.12), value: showsCloseButton)
+        .animation(animatesSelection ? .spring(response: 0.25, dampingFraction: 0.8) : nil,
+                   value: isSelected)
         .accessibilityLabel(window.spokenLabel(noOpenWindow: l10n.s.switcherNoOpenWindow,
                                                hiddenApp: l10n.s.panelHiddenItem,
                                                otherDesktop: l10n.s.switcherOtherDesktop))
@@ -1006,11 +1218,11 @@ private struct WindowCard: View {
                 Image(nsImage: icon)
                     .resizable()
                     .aspectRatio(contentMode: .fit)
-                    .frame(width: 84 * PreviewSizing.scale, height: 84 * PreviewSizing.scale)
-                    .switcherHiddenAppBadge(window.isAppHidden, size: 22 * PreviewSizing.scale)
+                    .frame(width: 84 * PreviewSizing.switcherScale, height: 84 * PreviewSizing.switcherScale)
+                    .switcherHiddenAppBadge(window.isAppHidden, size: 22 * PreviewSizing.switcherScale)
             }
             Text(l10n.s.switcherNoOpenWindow)
-                .font(.system(size: 11 * PreviewSizing.scale, weight: .medium))
+                .font(.system(size: 11 * PreviewSizing.switcherScale, weight: .medium))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
         }
@@ -1059,6 +1271,7 @@ private struct WindowCard: View {
         }
         .buttonStyle(.plain)
         .opacity(showsCloseButton ? 1 : 0)
+        .animation(.easeOut(duration: 0.12), value: showsCloseButton)
         .allowsHitTesting(showsCloseButton)
         .onHover { isCloseHovering = $0 }
         .help(l10n.s.dockPreviewCloseWindow)

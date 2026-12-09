@@ -39,9 +39,35 @@ final class ScreenTextService: ObservableObject {
         ScreenCaptureService.shared.capture(initial: .text)
     }
 
+    /// The QR shortcut. It uses the same selection surface as screen text,
+    /// then reads codes only, so a region of text is never sent through OCR.
+    func captureQR() {
+        ScreenCaptureService.shared.capture(initial: .qr)
+    }
+
+    /// Text capture opened any way other than the Copy text shortcut.
+    /// Read QR codes is the combined mode, and only this path consults it.
     func receiveUnifiedCapture(_ capture: ScreenshotSelectionController.Capture) {
-        recognitionGeneration += 1
-        recognize(capture.image)
+        recognize(capture.image,
+                  detectQRCodes: UserDefaults.standard.bool(
+                    forKey: DefaultsKey.screenOCRDetectQRCodes))
+    }
+
+    /// The Copy text shortcut. OCR only, so a code beside the paragraph
+    /// cannot replace the text even when Read QR codes is on.
+    func receiveDedicatedTextCapture(_ capture: ScreenshotSelectionController.Capture) {
+        recognize(capture.image, detectQRCodes: false)
+    }
+
+    func receiveQRCapture(_ capture: ScreenshotSelectionController.Capture) {
+        recognizeQR(capture.image)
+    }
+
+    /// Copies text from an image that has already been captured. Screenshot
+    /// previews expose QR results separately, so this path deliberately runs
+    /// text recognition even when the image also contains a code.
+    func copyText(from image: CGImage) {
+        recognize(image, detectQRCodes: false)
     }
 
     /// What a captured region turned out to hold.
@@ -51,27 +77,53 @@ final class ScreenTextService: ObservableObject {
         case empty
     }
 
-    private func recognize(_ image: CGImage) {
+    /// A QR-only pass. A code is copied and shown at the top of the screen.
+    /// A single web address can also be opened from that card.
+    private func recognizeQR(_ image: CGImage) {
+        guard AppFeature.screenOCR.isAvailable else { return }
+        recognitionGeneration += 1
         let generation = recognitionGeneration
-        let detectQRCodes = UserDefaults.standard.bool(forKey: DefaultsKey.screenOCRDetectQRCodes)
+        let pasteboardChangeCount = NSPasteboard.general.changeCount
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let reading = BarcodeDetector.read(Self.recognitionImage(image))
+            DispatchQueue.main.async { [weak self] in
+                guard self?.recognitionGeneration == generation,
+                      AppFeature.screenOCR.isAvailable,
+                      NSPasteboard.general.changeCount == pasteboardChangeCount else { return }
+                if let reading {
+                    Self.copyAndConfirm(reading.payload, openURL: reading.url)
+                } else {
+                    QuickToolHUD.show(icon: "qrcode", message: L10n.shared.s.qrScanNone)
+                }
+            }
+        }
+    }
+
+    private func recognize(_ image: CGImage, detectQRCodes: Bool) {
+        guard AppFeature.screenOCR.isAvailable else { return }
+        recognitionGeneration += 1
+        let generation = recognitionGeneration
+        let pasteboardChangeCount = NSPasteboard.general.changeCount
         let removeLineBreaks = UserDefaults.standard.bool(forKey: DefaultsKey.screenOCRRemoveLineBreaks)
         let fallbackLanguages = MediaSupport.recognitionLanguages(for: L10n.shared.language.rawValue)
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let outcome = ScreenTextService.outcome(for: image,
+            let outcome = ScreenTextService.outcome(for: ScreenTextService.recognitionImage(image),
                                                     detectQRCodes: detectQRCodes,
                                                     removeLineBreaks: removeLineBreaks,
                                                     fallbackLanguages: fallbackLanguages)
             DispatchQueue.main.async { [weak self] in
-                guard self?.recognitionGeneration == generation else { return }
+                // A later copy belongs to the user, even if this recognition
+                // is still the latest OCR request. Never replace it with a
+                // result from an earlier capture.
+                guard self?.recognitionGeneration == generation,
+                      AppFeature.screenOCR.isAvailable,
+                      NSPasteboard.general.changeCount == pasteboardChangeCount else { return }
                 let strings = L10n.shared.s
                 switch outcome {
                 case .qr(let reading):
-                    // Show what the code holds instead of copying it blindly;
-                    // the panel offers copy and, for a link, open.
                     QRResultController.shared.show(reading: reading)
                 case .text(let text):
-                    Self.copyToPasteboard(text)
-                    QuickToolHUD.show(icon: "text.viewfinder", message: strings.ocrCopied)
+                    Self.copyAndConfirm(text)
                 case .empty:
                     QuickToolHUD.show(icon: "text.viewfinder", message: strings.ocrNoText)
                 }
@@ -79,33 +131,103 @@ final class ScreenTextService: ObservableObject {
         }
     }
 
-    /// Decides what a captured region holds. A QR code wins over the text:
-    /// it is the thing the user pointed at, and the scan is a fast pass that
-    /// falls through to text recognition when no code is found. Pure enough
-    /// to exercise directly on a known image.
+    /// A capture can run to tens of megapixels, like a long scrolling
+    /// capture in a screenshot preview or a large area on an 8K display.
+    /// Past the bound the clipboard history's Copy text uses, either is
+    /// scaled down here, off the main thread, before Vision reads it.
+    private static func recognitionImage(_ image: CGImage) -> CGImage {
+        guard let size = ClipboardImageRecognition.scaledSize(width: image.width, height: image.height),
+              let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(data: nil,
+                                      width: size.width,
+                                      height: size.height,
+                                      bitsPerComponent: 8,
+                                      bytesPerRow: 0,
+                                      space: colorSpace,
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else { return image }
+        context.interpolationQuality = .high
+        context.draw(image, in: CGRect(x: 0, y: 0, width: size.width, height: size.height))
+        return context.makeImage() ?? image
+    }
+
+    /// Decides what a captured region holds. A QR code wins over the text
+    /// for the screen tool: it is the thing the user pointed at, and the
+    /// scan is a fast pass that falls through to text recognition when no
+    /// code is found. Clipboard history prefers words first, then a code,
+    /// because a screenshot of a page often contains an incidental QR.
+    /// Pure enough to exercise directly on a known image.
     static func outcome(for image: CGImage,
                         detectQRCodes: Bool,
                         removeLineBreaks: Bool,
-                        fallbackLanguages: [String] = ["en-US"]) -> Outcome {
-        if detectQRCodes, let reading = BarcodeDetector.read(image) {
+                        fallbackLanguages: [String] = ["en-US"],
+                        preferTextOverCodes: Bool = false) -> Outcome {
+        let prepared = preparedForRecognition(image)
+        if detectQRCodes, !preferTextOverCodes, let reading = BarcodeDetector.read(prepared) {
             return .qr(reading)
         }
 
-        var lines = recognizedLines(in: image,
+        var lines = recognizedLines(in: prepared,
+                                    level: .accurate,
+                                    automaticallyDetectLanguage: false,
+                                    preferredLanguages: fallbackLanguages)
+        if lines.isEmpty {
+            // Auto-detect is a second chance for a language that is not the
+            // UI language (a Japanese screenshot on a German Mac, for example).
+            lines = recognizedLines(in: prepared,
                                     level: .accurate,
                                     automaticallyDetectLanguage: true,
                                     preferredLanguages: fallbackLanguages)
+        }
         if lines.isEmpty {
             // The fast path uses a different recognition model. It is a
             // separate second chance when the accurate model returns no text.
-            lines = recognizedLines(in: image,
+            lines = recognizedLines(in: prepared,
                                     level: .fast,
                                     automaticallyDetectLanguage: false,
                                     preferredLanguages: fallbackLanguages)
         }
         let text = QuickToolsSupport.joinedRecognizedText(lines,
                                                          removingLineBreaks: removeLineBreaks)
-        return text.isEmpty ? .empty : .text(text)
+        if !text.isEmpty { return .text(text) }
+        if detectQRCodes, preferTextOverCodes, let reading = BarcodeDetector.read(prepared) {
+            return .qr(reading)
+        }
+        return .empty
+    }
+
+    /// Vision reads small clipboard screenshots more reliably when the
+    /// shortest side is at least ~720 px, and huge Retina captures stay
+    /// bounded so recognition cannot stall the history window.
+    static func preparedForRecognition(_ image: CGImage) -> CGImage {
+        let width = image.width
+        let height = image.height
+        guard width > 0, height > 0 else { return image }
+        let minSide = min(width, height)
+        let maxSide = max(width, height)
+        var scale = 1.0
+        if minSide < 720 {
+            scale = 720.0 / Double(minSide)
+        }
+        if Double(maxSide) * scale > 4096 {
+            scale = 4096.0 / Double(maxSide)
+        }
+        guard abs(scale - 1) >= 0.01 else { return image }
+        let newWidth = max(1, Int((Double(width) * scale).rounded()))
+        let newHeight = max(1, Int((Double(height) * scale).rounded()))
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let context = CGContext(
+            data: nil,
+            width: newWidth,
+            height: newHeight,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return image }
+        context.interpolationQuality = .high
+        context.draw(image, in: CGRect(x: 0, y: 0, width: newWidth, height: newHeight))
+        return context.makeImage() ?? image
     }
 
     private static func recognizedLines(
@@ -115,6 +237,7 @@ final class ScreenTextService: ObservableObject {
         preferredLanguages: [String] = []
     ) -> [QuickToolsSupport.RecognizedLine] {
         let request = VNRecognizeTextRequest()
+        request.revision = VNRecognizeTextRequest.currentRevision
         request.recognitionLevel = level
         request.usesLanguageCorrection = true
         request.automaticallyDetectsLanguage = automaticallyDetectLanguage
@@ -135,9 +258,17 @@ final class ScreenTextService: ObservableObject {
         }
     }
 
-    private static func copyToPasteboard(_ value: String) {
+    /// Shows the copied value only after the pasteboard accepts it. A QR
+    /// result panel uses the return value to stay open when copying fails.
+    @discardableResult
+    static func copyAndConfirm(_ value: String, openURL: URL? = nil) -> Bool {
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
-        pasteboard.setString(value, forType: .string)
+        pasteboard.declareVorssaintSource()
+        guard pasteboard.setString(value, forType: .string) else { return false }
+        QuickToolHUD.showCopied(title: L10n.shared.s.copiedToClipboard,
+                                detail: value,
+                                openURL: openURL)
+        return true
     }
 }

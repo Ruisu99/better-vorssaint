@@ -11,12 +11,77 @@ enum MediaTool: String, CaseIterable, Identifiable {
     case videoCompressor, gifMaker, imageCompressor, textExtractor
 
     var id: String { rawValue }
+
+    var inputTypes: [UTType] {
+        switch self {
+        case .videoCompressor, .gifMaker:
+            return [.movie, .video, .mpeg4Movie, .quickTimeMovie]
+        case .imageCompressor, .textExtractor:
+            return [.image]
+        }
+    }
+
+    func acceptsInputs(_ urls: [URL]) -> Bool {
+        guard !urls.isEmpty, self == .imageCompressor || urls.count == 1 else { return false }
+        return urls.allSatisfy { url in
+            guard url.isFileURL else { return false }
+            // Follow the selected link for its current type, keeping the user's
+            // original URL for display and output naming.
+            var current = url.resolvingSymlinksInPath()
+            current.removeAllCachedResourceValues()
+            guard let values = try? current.resourceValues(forKeys: [.contentTypeKey, .isRegularFileKey]),
+                  values.isRegularFile == true else { return false }
+            return MediaSupport.inputMatchesTool(contentType: values.contentType, inputTypes: inputTypes)
+        }
+    }
+}
+
+/// A cancelled duration lookup remains resumable, while a successful lookup
+/// stays attached to its input and tool instead of resetting a user's trim.
+struct MediaDurationLoading {
+    struct Request: Equatable {
+        let id = UUID()
+        let url: URL
+        let tool: MediaTool
+    }
+    private var loaded: Request?
+    private(set) var pending: Request?
+
+    mutating func reset() { self = Self() }
+    mutating func cancel() { pending = nil }
+
+    mutating func start(url: URL?, tool: MediaTool) -> Request? {
+        guard let url, tool == .videoCompressor || tool == .gifMaker else { reset(); return nil }
+        guard loaded?.url != url || loaded?.tool != tool else { return nil }
+        let request = Request(url: url, tool: tool)
+        pending = request
+        return request
+    }
+
+    mutating func finish(_ request: Request, duration: Double?) -> Double? {
+        guard pending == request else { return nil }
+        pending = nil
+        guard let duration, duration.isFinite, duration > 0 else { return nil }
+        let rounded = (duration * 10).rounded() / 10
+        guard rounded.isFinite, rounded > 0 else { return nil }
+        loaded = request
+        return rounded
+    }
 }
 
 enum MediaImageFormat: String, CaseIterable, Codable, Identifiable {
     case jpeg, heic, png, pdf
 
     var id: String { rawValue }
+
+    var contentType: UTType {
+        switch self {
+        case .jpeg: return .jpeg
+        case .heic: return .heic
+        case .png: return .png
+        case .pdf: return .pdf
+        }
+    }
 
     var fileExtension: String {
         switch self {
@@ -146,6 +211,14 @@ enum MediaImageWatermarkKind: String, CaseIterable, Codable, Identifiable {
     static func sanitized(_ value: String) -> MediaImageWatermarkKind {
         MediaImageWatermarkKind(rawValue: value) ?? .off
     }
+
+    func withoutLogo(text: String) -> Self {
+        switch self {
+        case .logo: return .off
+        case .textAndLogo: return text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? .off : .text
+        case .off, .text: return self
+        }
+    }
 }
 
 enum MediaImageWatermarkPosition: String, CaseIterable, Codable, Identifiable {
@@ -189,7 +262,7 @@ struct MediaImageWatermark: Codable, Equatable {
         self.logoPath = logoPath
         self.position = position
         self.opacity = MediaSupport.sanitizedOpacity(opacity)
-        self.margin = MediaSupport.sanitizedImageDimension(margin, fallback: 32, min: 0, max: 2000)
+        self.margin = min(2000, max(0, margin))
         self.scale = MediaSupport.sanitizedWatermarkScale(scale)
     }
 
@@ -674,10 +747,12 @@ enum MediaSupport {
 
     static func watermarkLogo(atPath path: String, maxPixel: Int = 2_048) -> CGImage? {
         let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty,
-              let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: trimmed) as CFURL, nil) else {
-            return nil
-        }
+        guard !trimmed.isEmpty else { return nil }
+        return imageThumbnail(at: URL(fileURLWithPath: trimmed), maxPixel: maxPixel)
+    }
+
+    static func imageThumbnail(at url: URL, maxPixel: Int) -> CGImage? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
         return CGImageSourceCreateThumbnailAtIndex(source, 0, [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
@@ -727,20 +802,37 @@ enum MediaSupport {
         }
         for index in profiles.indices {
             var watermark = profiles[index].options.watermark
+            watermark.kind = watermark.kind.withoutLogo(text: watermark.text)
             watermark.logoPath = ""
-            switch watermark.kind {
-            case .logo:
-                watermark.kind = .off
-            case .textAndLogo:
-                watermark.kind = watermark.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    ? .off : .text
-            case .off, .text:
-                break
-            }
             profiles[index].options.watermark = watermark
         }
         guard let portableData = try? JSONEncoder().encode(profiles) else { return nil }
         return String(data: portableData, encoding: .utf8)
+    }
+
+    /// Only the matching profile on this Mac can supply a logo. A rename,
+    /// reorder or new profile in the portable file does not change its identity.
+    static func restoringProfileLogos(_ portable: String, local: String) -> String {
+        let decoder = JSONDecoder()
+        guard var profiles = try? decoder.decode([MediaImageProfile].self, from: Data(portable.utf8)),
+              let saved = try? decoder.decode([MediaImageProfile].self, from: Data(local.utf8)) else {
+            return portable
+        }
+        let byID = Dictionary(grouping: saved, by: \.id)
+        let incomingIDs = Dictionary(grouping: profiles, by: \.id)
+        var restored = false
+        for index in profiles.indices {
+            let id = profiles[index].id
+            guard !id.isEmpty, incomingIDs[id]?.count == 1, let matches = byID[id], matches.count == 1,
+                  let original = matches.first?.options.watermark, original.usesLogo,
+                  profiles[index].options.watermark.kind == original.kind.withoutLogo(text: original.text)
+            else { continue }
+            profiles[index].options.watermark.kind = original.kind
+            profiles[index].options.watermark.logoPath = original.logoPath
+            restored = true
+        }
+        guard restored, let data = try? JSONEncoder().encode(profiles) else { return portable }
+        return String(decoding: data, as: UTF8.self)
     }
 
     static func integralImageSize(width: CGFloat, height: CGFloat) -> CGSize {
@@ -805,11 +897,13 @@ enum MediaSupport {
         try? fileManager.removeItem(at: stagedURL.deletingLastPathComponent())
     }
 
-    static func installStagedOutput(_ stagedURL: URL, at outputURL: URL) throws {
+    static func installStagedOutput(_ stagedURL: URL, at outputURL: URL,
+                                    replacingExisting: Bool = true) throws {
         let result: Int32 = stagedURL.withUnsafeFileSystemRepresentation { stagedPath in
             outputURL.withUnsafeFileSystemRepresentation { outputPath in
                 guard let stagedPath, let outputPath else { return Int32(-1) }
-                return rename(stagedPath, outputPath)
+                return replacingExisting ? rename(stagedPath, outputPath)
+                    : renamex_np(stagedPath, outputPath, UInt32(RENAME_EXCL))
             }
         }
         guard result == 0 else {
@@ -862,6 +956,7 @@ enum MediaSupport {
         case "it": return ["it-IT", "en-US"]
         case "ja": return ["ja-JP", "en-US"]
         case "ko": return ["ko-KR", "en-US"]
+        case "uk": return ["uk-UA", "en-US"]
         case "zh-Hans": return ["zh-Hans", "en-US"]
         case "zh-TW", "zh-HK": return ["zh-Hant", "en-US"]
         default: return ["en-US"]
