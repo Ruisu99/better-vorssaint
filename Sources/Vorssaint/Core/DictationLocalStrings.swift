@@ -45,7 +45,7 @@ extension FeatureStrings {
 extension DictationLocalStrings {
     static let enUS = DictationLocalStrings(
         engineWhisperLocal: "Whisper large-v3-turbo (local)",
-        engineCaption: "Local Whisper runs whisper.cpp on this Mac's GPU and is the most accurate offline choice for German.",
+        engineCaption: "Local Whisper runs whisper.cpp on this Mac’s GPU and is the most accurate offline choice for German.",
         historyToggle: "Add dictated text to clipboard history",
         historyCaption: "Each transcript also lands in the clipboard history, so it can be pasted again. Needs the clipboard history to be on; apps it ignores stay ignored.",
         sectionTitle: "Local Whisper",
