@@ -918,20 +918,31 @@ final class ClipboardHistoryService: ObservableObject {
         let names = types.map(\.rawValue)
         if ClipboardHistorySensitiveText.isConcealed(names) { return nil }
         if ClipboardHistorySensitiveText.isTransient(names) { return .transient }
-        let plainText = pasteboard.string(forType: .string)
-        let title = ClipboardHistoryCaptureSupport.imageTitle(
-            from: ClipboardHistoryPasteboardText.preferredText(
-                webURLString: webURLString(from: pasteboard),
-                plainText: plainText
-            )
-        )
+        // The plain text is read only when needed: a copied file can promise
+        // its name as text, and asking for it early would make the source app
+        // produce it for nothing.
+        var cachedPlainText: String??
+        func plainText() -> String? {
+            if let cachedPlainText { return cachedPlainText }
+            let text = pasteboard.string(forType: .string)
+            cachedPlainText = .some(text)
+            return text
+        }
+        func title() -> String {
+            ClipboardHistoryCaptureSupport.imageTitle(
+                from: ClipboardHistoryPasteboardText.preferredText(
+                    webURLString: webURLString(from: pasteboard),
+                    plainText: plainText()
+                )
+            ) ?? ""
+        }
         let paths = includeImagesFiles ? copiedFilePaths(from: pasteboard) : nil
         let isScreenshot = ClipboardHistoryCapturePolicy.isCopiedScreenshot(
             paths ?? [], in: ScreenshotSupport.copiedFilesDirectory())
         if includeImagesFiles, isScreenshot {
             guard let image = copiedPNGImage(from: pasteboard)
                 ?? pngImage(fromScreenshotFile: paths?.first) else { return nil }
-            return .image(image, title: title ?? "")
+            return .image(image, title: title())
         }
         // Spreadsheet cells also carry a picture of themselves; their text wins.
         let cells = ClipboardHistoryPasteboardText.cellText(from: pasteboard, types: types)
@@ -948,7 +959,7 @@ final class ClipboardHistoryService: ObservableObject {
                 let sensitive = cells.map {
                     ClipboardHistorySensitiveText.looksSensitive($0.trimmingCharacters(in: .whitespacesAndNewlines))
                 } ?? false
-                return .image(image, title: cells == nil ? (title ?? "") : "", containsSensitiveText: sensitive)
+                return .image(image, title: cells == nil ? title() : "", containsSensitiveText: sensitive)
             }
             if let paths {
                 return .files(paths)
@@ -957,10 +968,11 @@ final class ClipboardHistoryService: ObservableObject {
         guard cells == nil else { return nil }
         guard let text = ClipboardHistoryPasteboardText.preferredText(
             webURLString: webURLString(from: pasteboard),
-            plainText: plainText
+            plainText: plainText()
         ) else { return nil }
         let hasURL = types.contains(.URL) || types.contains(NSPasteboard.PasteboardType("NSURLPboardType"))
-        return .text(text, original: !hasURL && plainText != text ? plainText : nil)
+        let original = plainText()
+        return .text(text, original: !hasURL && original != text ? original : nil)
     }
 
     private static let maxCopiedFiles = 100
