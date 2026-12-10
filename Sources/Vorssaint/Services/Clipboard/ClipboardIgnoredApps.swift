@@ -58,6 +58,13 @@ final class ClipboardIgnoredApps: ObservableObject {
         lookup = Set(sanitized)
     }
 
+    /// Whether the history was told to leave this app's copies alone. Read by
+    /// features that add to the history themselves, such as Dictation.
+    func ignores(_ bundleID: String?) -> Bool {
+        guard let bundleID else { return false }
+        return lookup.contains(bundleID)
+    }
+
     func add(_ bundleID: String) {
         let bundleID = bundleID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !bundleID.isEmpty, !apps.contains(bundleID) else { return }

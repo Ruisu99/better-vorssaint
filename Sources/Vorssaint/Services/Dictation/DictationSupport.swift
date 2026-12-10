@@ -10,9 +10,11 @@ import Foundation
 /// AppKit, AVFoundation and Speech so the harness can test it without a
 /// running app.
 ///
-/// Privacy: the Apple and Parakeet engines never leave this Mac. The OpenAI
-/// engine sends the recorded audio to api.openai.com, and only while it is
-/// the engine chosen in Settings and a key has been entered.
+/// Privacy: the Apple, local Whisper and Parakeet engines never leave this
+/// Mac. The OpenAI engine sends the recorded audio to api.openai.com, and
+/// only while it is the engine chosen in Settings and a key has been entered.
+/// The local Whisper model is downloaded once, from Hugging Face, only when
+/// the person presses Download.
 enum DictationSupport {
     static let openAIHost = "api.openai.com"
     static let openAITranscriptionsPath = "/v1/audio/transcriptions"
@@ -29,8 +31,10 @@ enum DictationSupport {
 
     enum Engine: String, CaseIterable, Identifiable {
         case apple
-        case openAI
+        /// whisper.cpp with a downloaded Whisper large-v3-turbo model.
+        case whisperLocal
         case parakeet
+        case openAI
 
         var id: String { rawValue }
 
@@ -40,6 +44,9 @@ enum DictationSupport {
             guard let raw, let engine = Engine(rawValue: raw) else { return defaultEngine }
             return engine
         }
+
+        /// True for every engine that keeps the recording on this Mac.
+        var isLocal: Bool { self != .openAI }
     }
 
     // MARK: - Hold key
@@ -301,6 +308,142 @@ enum DictationSupport {
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
         return lines.last ?? ""
+    }
+
+    // MARK: - Local Whisper (whisper.cpp)
+
+    /// The downloadable models. Both are Whisper large-v3-turbo (809M
+    /// parameters) quantized to q5_0 for whisper.cpp, about 550 MB each.
+    /// The German one is primeline's fine-tune (Apache-2.0), which makes
+    /// clearly fewer mistakes in German than the original; the multilingual
+    /// one is OpenAI's own turbo (MIT) for every other language.
+    enum LocalWhisperModel: String, CaseIterable, Identifiable {
+        case germanTurbo
+        case multilingualTurbo
+
+        var id: String { rawValue }
+
+        static let defaultModel: LocalWhisperModel = .germanTurbo
+
+        static func sanitized(_ raw: String?) -> LocalWhisperModel {
+            guard let raw, let model = LocalWhisperModel(rawValue: raw) else { return defaultModel }
+            return model
+        }
+
+        /// Name of the file in the app's own model folder. Distinct per
+        /// model so switching never needs a second download.
+        var fileName: String {
+            switch self {
+            case .germanTurbo: return "ggml-large-v3-turbo-german-q5_0.bin"
+            case .multilingualTurbo: return "ggml-large-v3-turbo-q5_0.bin"
+            }
+        }
+
+        /// Pinned to one Hugging Face file over HTTPS; the SHA-256 below is
+        /// checked before the file is ever used.
+        var downloadURL: URL {
+            switch self {
+            case .germanTurbo:
+                return URL(string: "https://huggingface.co/cstr/whisper-large-v3-turbo-german-ggml/resolve/main/ggml-model-q5_0.bin")!
+            case .multilingualTurbo:
+                return URL(string: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin")!
+            }
+        }
+
+        var sha256: String {
+            switch self {
+            case .germanTurbo: return "15e92e3db0993c52fffa781513eec9253475331c1be808f8fb409285c9d9d030"
+            case .multilingualTurbo: return "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2"
+            }
+        }
+
+        var byteCount: Int64 { 574_041_195 }
+
+        /// The language the model is told to expect when the person left
+        /// the language on Automatic.
+        var preferredLanguage: LocalLanguage {
+            self == .germanTurbo ? .german : .automatic
+        }
+    }
+
+    enum LocalLanguage: String, CaseIterable, Identifiable {
+        case automatic
+        case german
+        case english
+
+        var id: String { rawValue }
+
+        static let defaultLanguage: LocalLanguage = .automatic
+
+        static func sanitized(_ raw: String?) -> LocalLanguage {
+            guard let raw, let language = LocalLanguage(rawValue: raw) else { return defaultLanguage }
+            return language
+        }
+
+        /// whisper.cpp's `-l` value.
+        var whisperCode: String {
+            switch self {
+            case .automatic: return "auto"
+            case .german: return "de"
+            case .english: return "en"
+            }
+        }
+    }
+
+    /// The `-l` value actually passed: an explicit choice wins, Automatic
+    /// follows the model (the German fine-tune is told German).
+    static func whisperLanguageCode(_ language: LocalLanguage, model: LocalWhisperModel) -> String {
+        language == .automatic ? model.preferredLanguage.whisperCode : language.whisperCode
+    }
+
+    /// Where Homebrew puts `whisper-cli` (`brew install whisper-cpp`), Apple
+    /// Silicon first. A GUI app gets no shell PATH, so the places are named.
+    static let whisperCLICandidates = [
+        "/opt/homebrew/bin/whisper-cli",
+        "/usr/local/bin/whisper-cli",
+        "/opt/local/bin/whisper-cli",
+    ]
+    static let whisperInstallHint = "brew install whisper-cpp"
+    static let whisperProcessTimeout: TimeInterval = 90
+
+    /// One transcription: no timestamps, no progress prints, the text written
+    /// to `<outputBase>.txt` so nothing a library logs can ride along.
+    static func whisperArguments(modelPath: String, wavPath: String, outputBase: String,
+                                 languageCode: String, threads: Int) -> [String] {
+        [
+            "-m", modelPath,
+            "-f", wavPath,
+            "-l", languageCode,
+            "-t", String(max(1, min(threads, 8))),
+            "-nt", "-np",
+            "-otxt", "-of", outputBase,
+        ]
+    }
+
+    /// whisper.cpp marks silence and noise in square brackets
+    /// ("[BLANK_AUDIO]", "[Musik]"); those are never words the person said.
+    static func cleanedWhisperOutput(_ raw: String) -> String {
+        let lines = raw
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        let joined = lines.joined(separator: " ")
+        let withoutMarkers = joined.replacingOccurrences(of: #"\[[^\]]*\]"#,
+                                                         with: " ",
+                                                         options: .regularExpression)
+        return withoutMarkers
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    // MARK: - Clipboard history
+
+    /// Whether a transcript also goes into the clipboard history: the
+    /// person's switch, a history that is actually recording, and an app in
+    /// front that the history was not told to ignore.
+    static func recordsInHistory(enabled: Bool, historyRunning: Bool, frontAppIgnored: Bool,
+                                 transcript: String) -> Bool {
+        enabled && historyRunning && !frontAppIgnored && !sanitizedTranscript(transcript).isEmpty
     }
 
     // MARK: - Text insertion
