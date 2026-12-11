@@ -48,6 +48,12 @@ final class QuickAIService: ObservableObject {
     @Published var provider = QuickAISupport.Provider.openAI {
         didSet {
             guard provider != oldValue else { return }
+            // A reply still streaming belongs to the old provider: stop it
+            // before the draft and the recent list switch over.
+            if isSending {
+                cancel()
+                draft = QuickAISupport.droppingTrailingEmptyAssistant(draft)
+            }
             UserDefaults.standard.set(provider.rawValue, forKey: DefaultsKey.quickAIProvider)
             hasAPIKey = Self.isConfigured(provider: provider)
             availableModels = modelCache[provider] ?? []
