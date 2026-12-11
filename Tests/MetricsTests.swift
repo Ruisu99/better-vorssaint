@@ -136,6 +136,7 @@ struct MetricsTests {
             }),
             ("transient-paste", { TransientPasteTests.run(suite) }),
             ("dictation", { DictationSupportTests.run(suite) }),
+            ("quick-ai", { QuickAIProviderTests.run(suite) }),
             ("notch-music", { NotchMusicExtrasTests.run(suite) }),
             ("notch", {
                 NotchTests.run(suite)

@@ -12,8 +12,18 @@ enum QuickAIStore {
         directoryURL?.appendingPathComponent("chats.json")
     }
 
+    /// The OpenAI key keeps the original file name, so keys saved before
+    /// providers existed stay the OpenAI key (and Dictation still finds it).
     static var apiKeyURL: URL? {
         directoryURL?.appendingPathComponent("api-key")
+    }
+
+    static func apiKeyURL(for provider: QuickAISupport.Provider) -> URL? {
+        switch provider {
+        case .openAI: return apiKeyURL
+        case .openRouter: return directoryURL?.appendingPathComponent("api-key-openrouter")
+        case .custom: return directoryURL?.appendingPathComponent("api-key-custom")
+        }
     }
 
     static var directoryURL: URL? {
@@ -55,6 +65,15 @@ enum QuickAIStore {
               let raw = String(data: data, encoding: .utf8)
         else { return "" }
         return QuickAISupport.sanitizedAPIKey(raw)
+    }
+
+    static func loadAPIKey(for provider: QuickAISupport.Provider) -> String {
+        loadAPIKey(from: apiKeyURL(for: provider))
+    }
+
+    @discardableResult
+    static func saveAPIKey(_ raw: String, for provider: QuickAISupport.Provider) -> Bool {
+        saveAPIKey(raw, to: apiKeyURL(for: provider))
     }
 
     @discardableResult

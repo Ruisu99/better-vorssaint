@@ -17,7 +17,7 @@ struct QuickAIChatView: View {
     var body: some View {
         VStack(spacing: 0) {
             header
-            Divider().opacity(0.35)
+            Divider().opacity(0.25)
             transcript
             composer
         }
@@ -33,46 +33,37 @@ struct QuickAIChatView: View {
         }
     }
 
+    private var providerStrings: QuickAIProviderStrings { .forLanguage(l10n.language) }
+
     private var header: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "sparkle")
+        HStack(spacing: 8) {
+            QuickAIAvatar(size: 22)
+            Text(headerTitle)
                 .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(Color.accentColor)
-            Text(strings.pageTitle)
-                .font(.system(size: 13, weight: .semibold))
+                .lineLimit(1)
+                .truncationMode(.tail)
             Spacer(minLength: 8)
-            Picker(strings.modelLabel, selection: $service.model) {
-                ForEach(QuickAISupport.Model.allCases) { model in
-                    Text(model.displayName).tag(model.rawValue)
-                }
-            }
-            .labelsHidden()
-            .frame(maxWidth: 150)
-            if !QuickAISupport.ReasoningEffort.options(for: service.model).isEmpty {
-                Picker(strings.intensityLabel, selection: $service.reasoningEffort) {
-                    ForEach(QuickAISupport.ReasoningEffort.allCases) { effort in
-                        Text(effort.displayName).tag(effort.rawValue)
-                    }
-                }
-                .labelsHidden()
-                .frame(maxWidth: 110)
-            }
-            Toggle(service.webSearch ? strings.webSearchOn : strings.webSearchOff,
-                   isOn: $service.webSearch)
-                .toggleStyle(.checkbox)
-                .font(.caption)
+            QuickAIModelMenu()
+            QuickAIWebSearchToggle()
             Menu {
-                Button(strings.newChat) {
+                Button(providerStrings.newChat) {
                     service.resetDraft(keepingContext: false)
                     draftText = ""
                 }
                 if !service.savedChats.isEmpty {
                     Divider()
-                    ForEach(service.savedChats) { chat in
-                        Button {
-                            service.loadChat(chat.id)
-                        } label: {
-                            Text(chat.title.isEmpty ? strings.pageTitle : chat.title)
+                    Section(strings.savedChats) {
+                        ForEach(service.savedChats) { chat in
+                            Button {
+                                service.loadChat(chat.id)
+                            } label: {
+                                if chat.id == service.selectedChatID {
+                                    Label(chat.title.isEmpty ? strings.pageTitle : chat.title,
+                                          systemImage: "checkmark")
+                                } else {
+                                    Text(chat.title.isEmpty ? strings.pageTitle : chat.title)
+                                }
+                            }
                         }
                     }
                 }
@@ -83,37 +74,51 @@ struct QuickAIChatView: View {
                     }
                 }
             } label: {
-                Image(systemName: "clock")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(.secondary)
+                headerIcon("clock.arrow.circlepath")
             }
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
             .fixedSize()
             .help(strings.savedChats)
             Button {
+                service.resetDraft(keepingContext: false)
+                draftText = ""
+            } label: {
+                headerIcon("square.and.pencil")
+            }
+            .buttonStyle(QuickAIHoverButtonStyle())
+            .help(providerStrings.newChat)
+            Button {
                 service.hideWindow()
             } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 22, height: 22)
-                    .background(Circle().fill(Color.primary.opacity(0.08)))
+                headerIcon("xmark")
             }
-            .buttonStyle(.plain)
+            .buttonStyle(QuickAIHoverButtonStyle())
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
+        .padding(.leading, 14)
+        .padding(.trailing, 10)
+        .padding(.vertical, 10)
+    }
+
+    private var headerTitle: String {
+        let title = service.draft.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        return title.isEmpty ? strings.pageTitle : title
+    }
+
+    private func headerIcon(_ symbol: String) -> some View {
+        Image(systemName: symbol)
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(.secondary)
+            .frame(width: 26, height: 24)
+            .contentShape(Rectangle())
     }
 
     private var transcript: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 16) {
+                LazyVStack(alignment: .leading, spacing: 18) {
                     if !service.draft.contextNote.isEmpty {
-                        Label(strings.attachedContext, systemImage: "text.cursor")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                        QuickAIContextChip(text: service.draft.contextNote)
                     }
                     ForEach(service.draft.messages) { message in
                         QuickAIMessageBubble(
@@ -123,9 +128,7 @@ struct QuickAIChatView: View {
                         .id(message.id)
                     }
                     if let error = service.lastError {
-                        Text(error)
-                            .font(.caption)
-                            .foregroundStyle(.orange)
+                        QuickAIErrorRow(text: error)
                     }
                     if service.draft.messages.isEmpty, service.lastError == nil, !service.isSending {
                         emptyState
@@ -133,8 +136,9 @@ struct QuickAIChatView: View {
                     Color.clear.frame(height: 1).id("quick-ai-end")
                 }
                 .padding(.horizontal, 18)
-                .padding(.vertical, 14)
+                .padding(.vertical, 16)
             }
+            .scrollIndicators(.automatic)
             .onChange(of: service.draft.messages.count) { _, _ in
                 proxy.scrollTo("quick-ai-end", anchor: .bottom)
             }
@@ -145,40 +149,21 @@ struct QuickAIChatView: View {
     }
 
     private var emptyState: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(spacing: 14) {
+            QuickAIAvatar(size: 40)
             Text(strings.emptyChatHint)
                 .font(.system(size: 13))
                 .foregroundStyle(.secondary)
-            if !service.draft.contextNote.isEmpty {
-                HStack(spacing: 8) {
-                    chip(strings.selectionImprove, symbol: "wand.and.stars") {
-                        service.runSelectionAction(.improve)
-                    }
-                    chip(strings.selectionSummarize, symbol: "doc.text") {
-                        service.runSelectionAction(.summarize)
-                    }
-                    chip(strings.selectionTranslate, symbol: "character.book.closed") {
-                        service.runSelectionAction(.translate)
-                    }
-                }
-            }
-            HStack(spacing: 8) {
-                chip(strings.researchThisQuestion, symbol: "globe") {
-                    service.enableResearchMode()
-                }
-                chip(strings.thinkHarder, symbol: "lightbulb", selected: service.isThinkHarderOn) {
-                    service.enableThinkHarder()
-                }
-            }
+                .multilineTextAlignment(.center)
+            QuickAIActionChips(showSelectionActions: !service.draft.contextNote.isEmpty,
+                               showThinkHarder: true)
         }
-        .font(.system(size: 12, weight: .semibold))
-        .buttonStyle(.plain)
-        .foregroundStyle(.secondary)
+        .frame(maxWidth: .infinity)
+        .padding(.top, 70)
     }
 
     private var composer: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Divider().opacity(0.35)
             if isDropTargeted {
                 Text(strings.dropPhotoHint)
                     .font(.caption)
@@ -192,48 +177,28 @@ struct QuickAIChatView: View {
                     .textFieldStyle(.plain)
                     .font(.system(size: 14))
                     .lineLimit(1...8)
+                    .padding(.vertical, 5)
                     .disabled(service.isSending)
-                Button(strings.send) { send() }
-                    .disabled(!service.canSendComposer(draftText) || service.isSending)
-                    .keyboardShortcut(.return, modifiers: [])
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
+                QuickAISendButton(canSend: service.canSendComposer(draftText),
+                                  isSending: service.isSending,
+                                  send: send,
+                                  stop: { service.cancel() })
             }
-            HStack(spacing: 12) {
-                Button(strings.copyResult) { service.copyLastAssistantReply() }
-                    .disabled(service.lastAssistantReply() == nil)
-                Button(strings.insertReply) { service.insertLastAssistantReplyAtCaret() }
-                    .disabled(service.isSending || service.lastAssistantReply() == nil)
-                if !service.draft.messages.isEmpty {
-                    Button(strings.keepChat) { service.persistDraft() }
-                }
-                Spacer()
-            }
-            .font(.system(size: 11, weight: .semibold))
-            .buttonStyle(.plain)
-            .foregroundStyle(.secondary)
+            .padding(.leading, 6)
+            .padding(.trailing, 6)
+            .padding(.vertical, 6)
+            .background(
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .fill(Color.primary.opacity(0.06))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.5)
+            )
         }
         .padding(.horizontal, 14)
         .padding(.bottom, 14)
-        .padding(.top, 8)
-    }
-
-    private func chip(_ title: String, symbol: String, selected: Bool = false,
-                      action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Label(title, systemImage: symbol)
-                .font(.system(size: 11, weight: .semibold))
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .foregroundStyle(selected ? Color.accentColor : Color.primary)
-                .background(
-                    Capsule(style: .continuous)
-                        .fill(selected
-                              ? Color.accentColor.opacity(0.16)
-                              : Color.primary.opacity(0.08))
-                )
-        }
-        .buttonStyle(.plain)
+        .padding(.top, 6)
     }
 
     private func isStreaming(_ message: QuickAISupport.Message) -> Bool {

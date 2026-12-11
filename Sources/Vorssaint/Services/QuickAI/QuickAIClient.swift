@@ -3,23 +3,32 @@
 
 import Foundation
 
-/// Talks to OpenAI with the person's own key. One request at a time; the
+/// Talks to the provider the person picked (OpenAI, OpenRouter, or their own
+/// OpenAI-compatible server) with their own key. One request at a time; the
 /// service owns cancellation. Replies arrive as SSE so the bubble can type
 /// instead of waiting for the whole answer.
 enum QuickAIClient {
     static func send(chat: QuickAISupport.Chat,
                       apiKey: String,
+                      baseURL: String? = QuickAISupport.Provider.openAI.defaultBaseURL,
                       languageCode: String,
                       reasoningEffort: String = QuickAISupport.defaultReasoningEffort,
                       session: URLSession = .shared,
                       onDelta: (@Sendable (String) async -> Void)? = nil)
     async -> Result<String, QuickAISupport.SendError> {
+        let provider = chat.provider
         let key = QuickAISupport.sanitizedAPIKey(apiKey)
-        guard QuickAISupport.hasAPIKey(key) else { return .failure(.noKey) }
+        if provider.requiresKey, !QuickAISupport.hasAPIKey(key) { return .failure(.noKey) }
         guard chat.messages.contains(where: { $0.role == .user }) else { return .failure(.noText) }
+        guard let baseURL else { return .failure(.network) }
 
-        let useResponses = QuickAISupport.usesResponsesAPI(model: chat.model, webSearch: chat.webSearch)
-        let url = useResponses ? QuickAISupport.responsesURL() : QuickAISupport.chatURL()
+        let useResponses = QuickAISupport.usesResponsesAPI(model: chat.model,
+                                                           webSearch: chat.webSearch,
+                                                           provider: provider)
+        guard let url = QuickAISupport.endpointURL(
+            base: baseURL,
+            path: useResponses ? "/responses" : "/chat/completions")
+        else { return .failure(.network) }
         let imagesByMessage = QuickAIStore.resolvedImages(for: chat)
         let body = useResponses
             ? QuickAISupport.responsesBody(chat: chat,
@@ -34,7 +43,8 @@ enum QuickAIClient {
                                                  imagesByMessage: imagesByMessage)
         guard let body else { return .failure(.parse) }
 
-        let request = QuickAISupport.request(url: url, apiKey: key, body: body, stream: true)
+        let request = QuickAISupport.request(url: url, apiKey: key, body: body, stream: true,
+                                             provider: provider)
         do {
             let (bytes, response) = try await session.bytes(for: request)
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
@@ -51,6 +61,26 @@ enum QuickAIClient {
         }
     }
 
+    /// Model ids the endpoint offers. OpenRouter answers without a key.
+    static func listModels(provider: QuickAISupport.Provider,
+                           baseURL: String?,
+                           apiKey: String,
+                           session: URLSession = .shared) async -> [String]? {
+        guard let baseURL,
+              let request = QuickAISupport.modelListRequest(base: baseURL, apiKey: apiKey,
+                                                            provider: provider)
+        else { return nil }
+        do {
+            let (data, response) = try await session.data(for: request)
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            guard (200...299).contains(status) else { return nil }
+            let models = QuickAISupport.Model.parseModelList(data)
+            return models.isEmpty ? nil : models
+        } catch {
+            return nil
+        }
+    }
+
     private static func readStream(_ bytes: URLSession.AsyncBytes,
                                    responses: Bool,
                                    onDelta: (@Sendable (String) async -> Void)?)
@@ -60,6 +90,8 @@ enum QuickAIClient {
         var sawDone = false
         for try await line in bytes.lines {
             if Task.isCancelled { return .failure(.cancelled) }
+            // OpenRouter sends ": OPENROUTER PROCESSING" keep-alive comments.
+            if line.hasPrefix(":") { continue }
             switch QuickAISupport.parseSSELine(line, responses: responses) {
             case .ignore:
                 continue

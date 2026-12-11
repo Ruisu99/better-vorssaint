@@ -3,21 +3,23 @@
 
 import Foundation
 
-/// OpenAI chat shaping for Quick AI. Pure so the harness can pin prompts,
-/// URLs, models and JSON without standing up a network. The only host this
-/// feature ever names is api.openai.com, and only after the person types a
-/// message with their own key.
+/// Chat shaping for Quick AI. Pure so the harness can pin prompts, URLs,
+/// models and JSON without standing up a network. Quick AI talks to one
+/// OpenAI-compatible endpoint the person picked (OpenAI, OpenRouter, or a
+/// custom base URL), and only after they type a message with their own key.
 enum QuickAISupport {
     static let apiHost = "api.openai.com"
     static let chatPath = "/v1/chat/completions"
     static let responsesPath = "/v1/responses"
-    static let defaultModel = Model.gpt56Luna.rawValue
+    static let defaultModel = Model.defaultOpenAIModel
     static let defaultReasoningEffort = ReasoningEffort.high.rawValue
     static let maximumInputLength = 20_000
     static let maximumMessagesPerChat = 80
     static let maximumSavedChats = 40
     static let maximumImagesPerMessage = 4
     static let maximumVisionImageBytes = 4 * 1_024 * 1_024
+    static let maximumModelIDLength = 200
+    static let maximumRecentModels = 6
     static let collapseLineCount = 10
     static let collapseCharacterCount = 480
     static let requestTimeout: TimeInterval = 90
@@ -29,50 +31,184 @@ enum QuickAISupport {
     private static let kVK_ANSI_Grave = 50
     private static let kVK_ANSI_Slash = 44
 
-    enum Model: String, CaseIterable, Identifiable {
-        case gpt56Luna = "gpt-5.6-luna"
-        case gpt56Terra = "gpt-5.6-terra"
-        case gpt56Sol = "gpt-5.6-sol"
-        case gpt41Mini = "gpt-4.1-mini"
-        case gpt41 = "gpt-4.1"
-        case gpt4oMini = "gpt-4o-mini"
+    /// Where Quick AI sends its requests. Every provider speaks the OpenAI
+    /// Chat Completions shape; only OpenAI itself also gets the Responses API.
+    enum Provider: String, CaseIterable, Identifiable, Codable {
+        case openAI = "openai"
+        case openRouter = "openrouter"
+        case custom
 
         var id: String { rawValue }
 
         var displayName: String {
             switch self {
-            case .gpt56Luna: return "GPT-5.6 Luna"
-            case .gpt56Terra: return "GPT-5.6 Terra"
-            case .gpt56Sol: return "GPT-5.6 Sol"
-            case .gpt41Mini: return "GPT-4.1 mini"
-            case .gpt41: return "GPT-4.1"
-            case .gpt4oMini: return "GPT-4o mini"
+            case .openAI: return "OpenAI"
+            case .openRouter: return "OpenRouter"
+            case .custom: return "Custom"
             }
         }
 
-        var supportsReasoning: Bool {
+        /// Base URL including the version segment, without a trailing slash.
+        var defaultBaseURL: String {
             switch self {
-            case .gpt56Luna, .gpt56Terra, .gpt56Sol: return true
-            case .gpt41Mini, .gpt41, .gpt4oMini: return false
+            case .openAI: return "https://api.openai.com/v1"
+            case .openRouter: return "https://openrouter.ai/api/v1"
+            case .custom: return ""
             }
         }
 
-        static func supportsReasoning(_ raw: String) -> Bool {
-            Model(rawValue: raw)?.supportsReasoning
-                ?? raw.lowercased().hasPrefix("gpt-5.6")
+        var defaultModel: String {
+            switch self {
+            case .openAI: return Model.defaultOpenAIModel
+            case .openRouter: return Model.defaultOpenRouterModel
+            case .custom: return ""
+            }
         }
 
-        static func sanitized(_ raw: String?) -> String {
-            let trimmed = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.isEmpty { return defaultModel }
-            if trimmed.count > 80 { return defaultModel }
-            // Older defaults still work; unknown short ids stay as typed so a
-            // future OpenAI alias the person pastes is not silently replaced.
-            return trimmed
+        /// A local server (Ollama, LM Studio) usually needs no key at all.
+        var requiresKey: Bool { self != .custom }
+
+        var supportsWebSearch: Bool { self != .custom }
+
+        var keyPlaceholder: String {
+            switch self {
+            case .openAI: return "sk-…"
+            case .openRouter: return "sk-or-…"
+            case .custom: return ""
+            }
+        }
+
+        static func sanitized(_ raw: String?) -> Provider {
+            Provider(rawValue: (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+                ?? .openAI
         }
     }
 
-    /// How hard a GPT-5.6 model thinks. Older chat models ignore this.
+    /// Model ids are free text: whatever the provider accepts. These are only
+    /// suggestions shown next to the field.
+    enum Model {
+        static let defaultOpenAIModel = "gpt-6.2-sol"
+        static let defaultOpenRouterModel = "openrouter/auto"
+
+        static let openAISuggestions = [
+            "gpt-6.2-astra",
+            "gpt-6.2-sol",
+            "gpt-6-luna",
+            "gpt-5.4-mini",
+        ]
+
+        static let openRouterSuggestions = [
+            "openrouter/auto",
+            "anthropic/claude-fable-5.2",
+            "anthropic/claude-mythos-5.2",
+            "openai/gpt-6.2-astra",
+            "openai/gpt-6.2-sol",
+            "google/gemini-4-neon",
+        ]
+
+        /// Built-in ids from earlier versions. They were the only choices, so
+        /// a saved one is moved to its current counterpart instead of staying
+        /// on an outdated model forever.
+        static let legacyReplacements: [String: String] = [
+            "gpt-5.6-luna": "gpt-6-luna",
+            "gpt-5.6-terra": "gpt-6.2-sol",
+            "gpt-5.6-sol": "gpt-6.2-sol",
+            "gpt-4.1-mini": "gpt-6-luna",
+            "gpt-4.1": "gpt-6.2-sol",
+            "gpt-4o-mini": "gpt-6-luna",
+        ]
+
+        static func suggestions(for provider: Provider) -> [String] {
+            switch provider {
+            case .openAI: return openAISuggestions
+            case .openRouter: return openRouterSuggestions
+            case .custom: return []
+            }
+        }
+
+        /// Short label for menus: "anthropic/claude-fable-5.2" reads as
+        /// "claude-fable-5.2", the provider prefix stays in the tooltip.
+        static func shortName(_ raw: String) -> String {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let slash = trimmed.lastIndex(of: "/") else { return trimmed }
+            let tail = trimmed[trimmed.index(after: slash)...]
+            return tail.isEmpty ? trimmed : String(tail)
+        }
+
+        /// OpenAI reasoning models: GPT-5 and later, and the o-series.
+        static func isOpenAIReasoningModel(_ raw: String) -> Bool {
+            var id = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if let slash = id.lastIndex(of: "/") { id = String(id[id.index(after: slash)...]) }
+            if id.hasPrefix("gpt-") {
+                let digits = id.dropFirst(4).prefix { $0.isNumber }
+                guard let major = Int(digits) else { return false }
+                return major >= 5 && !id.contains("-chat")
+            }
+            if id.count >= 2, id.first == "o", id.dropFirst().first?.isNumber == true {
+                return true
+            }
+            return false
+        }
+
+        static func supportsReasoning(_ raw: String, provider: Provider = .openAI) -> Bool {
+            switch provider {
+            case .openAI: return isOpenAIReasoningModel(raw)
+            // OpenRouter normalizes `reasoning` and drops it for models that
+            // cannot think, so the picker stays available for every id.
+            case .openRouter: return true
+            case .custom: return false
+            }
+        }
+
+        static func sanitized(_ raw: String?, provider: Provider = .openAI) -> String {
+            let trimmed = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty || trimmed.count > maximumModelIDLength
+                || trimmed.contains(where: { $0.isNewline }) {
+                return provider.defaultModel
+            }
+            if provider == .openAI, let replacement = legacyReplacements[trimmed] {
+                return replacement
+            }
+            return trimmed
+        }
+
+        /// Most recent first, unique, capped.
+        static func recents(adding model: String, to list: [String]) -> [String] {
+            let id = model.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !id.isEmpty, id.count <= maximumModelIDLength else { return list }
+            var next = [id]
+            for item in list where item != id && next.count < maximumRecentModels {
+                next.append(item)
+            }
+            return next
+        }
+
+        /// `GET /models` answer from any OpenAI-compatible server.
+        static func parseModelList(_ data: Data) -> [String] {
+            guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let items = object["data"] as? [[String: Any]]
+            else { return [] }
+            var seen = Set<String>()
+            return items.compactMap { $0["id"] as? String }
+                .filter { !$0.isEmpty && $0.count <= maximumModelIDLength && !$0.hasSuffix(":batch") }
+                .filter { seen.insert($0).inserted }
+                .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+        }
+
+        /// Best matches for what the person is typing: prefix hits first.
+        static func matches(_ query: String, in models: [String], limit: Int = 8) -> [String] {
+            let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !needle.isEmpty else { return Array(models.prefix(limit)) }
+            let hits = models.filter { $0.lowercased().contains(needle) && $0.lowercased() != needle }
+            let prefixed = hits.filter {
+                $0.lowercased().hasPrefix(needle) || shortName($0).lowercased().hasPrefix(needle)
+            }
+            let rest = hits.filter { !prefixed.contains($0) }
+            return Array((prefixed + rest).prefix(limit))
+        }
+    }
+
+    /// How hard a reasoning model thinks. Other models ignore this.
     enum ReasoningEffort: String, CaseIterable, Identifiable {
         case none
         case low
@@ -99,13 +235,47 @@ enum QuickAISupport {
                 ?? .medium
         }
 
-        static func options(for model: String) -> [ReasoningEffort] {
-            Model.supportsReasoning(model) ? allCases : []
+        static func options(for model: String, provider: Provider = .openAI) -> [ReasoningEffort] {
+            Model.supportsReasoning(model, provider: provider) ? allCases : []
         }
     }
 
-    static func usesResponsesAPI(model: String, webSearch: Bool) -> Bool {
-        webSearch || Model.supportsReasoning(model)
+    static func usesResponsesAPI(model: String, webSearch: Bool, provider: Provider = .openAI) -> Bool {
+        guard provider == .openAI else { return false }
+        return webSearch || Model.supportsReasoning(model, provider: .openAI)
+    }
+
+    /// Accepts what people paste: a bare host, a full base URL, or the whole
+    /// chat completions URL. HTTPS only, except plain HTTP to this Mac for a
+    /// local server. Returns nil for anything else.
+    static func sanitizedBaseURL(_ raw: String?) -> String? {
+        var text = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, text.count <= 300, !text.contains(where: { $0.isWhitespace }) else { return nil }
+        if !text.contains("://") { text = "https://" + text }
+        for suffix in ["/chat/completions", "/responses", "/models"] where text.lowercased().hasSuffix(suffix) {
+            text = String(text.dropLast(suffix.count))
+        }
+        while text.hasSuffix("/") { text.removeLast() }
+        guard let components = URLComponents(string: text),
+              let scheme = components.scheme?.lowercased(),
+              let host = components.host?.lowercased(), !host.isEmpty,
+              components.user == nil, components.password == nil,
+              components.query == nil, components.fragment == nil
+        else { return nil }
+        let isLocal = host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]"
+        guard scheme == "https" || (scheme == "http" && isLocal) else { return nil }
+        return text
+    }
+
+    static func baseURL(provider: Provider, custom: String?) -> String? {
+        switch provider {
+        case .openAI, .openRouter: return provider.defaultBaseURL
+        case .custom: return sanitizedBaseURL(custom)
+        }
+    }
+
+    static func endpointURL(base: String, path: String) -> URL? {
+        URL(string: base + path)
     }
 
     /// Single key that, while the command bar is open, enters Quick AI.
@@ -184,23 +354,33 @@ enum QuickAISupport {
         var content: String
         var createdAt: Date
         var images: [ImageAttachment]
+        /// What the bubble shows instead of `content`, for a prompt the app
+        /// wrote (a selection action). The model still gets `content`.
+        var label: String?
 
         init(id: UUID = UUID(),
              role: Role,
              content: String,
              createdAt: Date = Date(),
-             images: [ImageAttachment] = []) {
+             images: [ImageAttachment] = [],
+             label: String? = nil) {
             self.id = id
             self.role = role
             self.content = content
             self.createdAt = createdAt
             self.images = images
+            self.label = label
         }
 
         var hasPhotos: Bool { !images.isEmpty }
 
+        var displayText: String {
+            let shown = (label ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return shown.isEmpty ? content : shown
+        }
+
         private enum CodingKeys: String, CodingKey {
-            case id, role, content, createdAt, images
+            case id, role, content, createdAt, images, label
         }
 
         init(from decoder: Decoder) throws {
@@ -210,6 +390,7 @@ enum QuickAISupport {
             content = try container.decodeIfPresent(String.self, forKey: .content) ?? ""
             createdAt = try container.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
             images = try container.decodeIfPresent([ImageAttachment].self, forKey: .images) ?? []
+            label = try container.decodeIfPresent(String.self, forKey: .label)
         }
 
         func encode(to encoder: Encoder) throws {
@@ -221,6 +402,9 @@ enum QuickAISupport {
             if !images.isEmpty {
                 try container.encode(images, forKey: .images)
             }
+            if let label, !label.isEmpty {
+                try container.encode(label, forKey: .label)
+            }
         }
     }
 
@@ -229,6 +413,7 @@ enum QuickAISupport {
         var title: String
         var messages: [Message]
         var model: String
+        var provider: Provider
         var webSearch: Bool
         var contextNote: String
         var createdAt: Date
@@ -238,6 +423,7 @@ enum QuickAISupport {
              title: String = "",
              messages: [Message] = [],
              model: String = QuickAISupport.defaultModel,
+             provider: Provider = .openAI,
              webSearch: Bool = false,
              contextNote: String = "",
              createdAt: Date = Date(),
@@ -246,10 +432,43 @@ enum QuickAISupport {
             self.title = title
             self.messages = messages
             self.model = model
+            self.provider = provider
             self.webSearch = webSearch
             self.contextNote = contextNote
             self.createdAt = createdAt
             self.updatedAt = updatedAt
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case id, title, messages, model, provider, webSearch, contextNote, createdAt, updatedAt
+        }
+
+        /// Chats saved before providers existed were all OpenAI chats.
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            id = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+            title = try container.decodeIfPresent(String.self, forKey: .title) ?? ""
+            messages = try container.decodeIfPresent([Message].self, forKey: .messages) ?? []
+            provider = Provider.sanitized(try container.decodeIfPresent(String.self, forKey: .provider))
+            model = Model.sanitized(try container.decodeIfPresent(String.self, forKey: .model),
+                                    provider: provider)
+            webSearch = try container.decodeIfPresent(Bool.self, forKey: .webSearch) ?? false
+            contextNote = try container.decodeIfPresent(String.self, forKey: .contextNote) ?? ""
+            createdAt = try container.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+            updatedAt = try container.decodeIfPresent(Date.self, forKey: .updatedAt) ?? createdAt
+        }
+
+        func encode(to encoder: Encoder) throws {
+            var container = encoder.container(keyedBy: CodingKeys.self)
+            try container.encode(id, forKey: .id)
+            try container.encode(title, forKey: .title)
+            try container.encode(messages, forKey: .messages)
+            try container.encode(model, forKey: .model)
+            try container.encode(provider.rawValue, forKey: .provider)
+            try container.encode(webSearch, forKey: .webSearch)
+            try container.encode(contextNote, forKey: .contextNote)
+            try container.encode(createdAt, forKey: .createdAt)
+            try container.encode(updatedAt, forKey: .updatedAt)
         }
     }
 
@@ -263,8 +482,8 @@ enum QuickAISupport {
         case cancelled
     }
 
-    /// Only the OpenAI API, over HTTPS. A custom host is refused so a pasted
-    /// "endpoint" cannot silently send the key and the prompt somewhere else.
+    /// OpenAI over HTTPS. Other providers go through `endpointURL`, built
+    /// from the base URL the person chose in Settings.
     static func chatURL() -> URL {
         URL(string: "https://\(apiHost)\(chatPath)")!
     }
@@ -468,6 +687,7 @@ enum QuickAISupport {
 
     static func appending(userText: String,
                           images: [ImageAttachment] = [],
+                          label: String? = nil,
                           to chat: Chat,
                           now: Date = Date()) -> Chat? {
         let text = clipped(userText)
@@ -476,14 +696,17 @@ enum QuickAISupport {
         var next = chat
         if next.messages.count >= maximumMessagesPerChat { return nil }
         if next.messages.isEmpty {
-            if text.isEmpty {
+            if let label, !label.isEmpty {
+                next.title = title(from: label)
+            } else if text.isEmpty {
                 let named = photos.first?.title.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 next.title = named.isEmpty ? "Photo" : title(from: named)
             } else {
                 next.title = title(from: text)
             }
         }
-        next.messages.append(Message(role: .user, content: text, createdAt: now, images: photos))
+        next.messages.append(Message(role: .user, content: text, createdAt: now, images: photos,
+                                     label: label))
         next.updatedAt = now
         return next
     }
@@ -745,10 +968,11 @@ enum QuickAISupport {
                                     reasoningEffort: String = defaultReasoningEffort,
                                     stream: Bool = false,
                                     imagesByMessage: [UUID: [ResolvedImage]] = [:]) -> Data? {
-        _ = reasoningEffort
+        let provider = chat.provider
+        let search = chat.webSearch && provider == .openRouter
         var messages: [[String: Any]] = [
             ["role": "system",
-             "content": conversationSystemPrompt(webSearch: false, languageCode: languageCode)],
+             "content": conversationSystemPrompt(webSearch: search, languageCode: languageCode)],
         ]
         if let preamble = contextPreamble(chat.contextNote) {
             messages.append(["role": "system", "content": preamble])
@@ -758,12 +982,25 @@ enum QuickAISupport {
                                            images: imagesByMessage[message.id] ?? [],
                                            responses: false))
         }
-        let payload: [String: Any] = [
-            "model": Model.sanitized(chat.model),
+        var payload: [String: Any] = [
+            "model": Model.sanitized(chat.model, provider: provider),
             "messages": messages,
-            "temperature": 0.4,
             "stream": stream,
         ]
+        switch provider {
+        case .openAI:
+            payload["temperature"] = 0.4
+        case .openRouter:
+            // Temperature stays the model's own: thinking models refuse 0.4.
+            payload["reasoning"] = [
+                "effort": ReasoningEffort.sanitized(reasoningEffort).rawValue,
+            ]
+            if search {
+                payload["tools"] = [["type": "openrouter:web_search"]]
+            }
+        case .custom:
+            break
+        }
         return try? JSONSerialization.data(withJSONObject: payload)
     }
 
@@ -789,7 +1026,7 @@ enum QuickAISupport {
                                         responses: true))
         }
         var payload: [String: Any] = [
-            "model": Model.sanitized(chat.model),
+            "model": Model.sanitized(chat.model, provider: .openAI),
             "input": input,
             "stream": stream,
         ]
@@ -888,16 +1125,37 @@ enum QuickAISupport {
         return .network
     }
 
-    static func request(url: URL, apiKey: String, body: Data, stream: Bool = false) -> URLRequest {
+    static func request(url: URL, apiKey: String, body: Data, stream: Bool = false,
+                        provider: Provider = .openAI) -> URLRequest {
         var request = URLRequest(url: url, timeoutInterval: requestTimeout)
         request.httpMethod = "POST"
-        request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        applyHeaders(to: &request, apiKey: apiKey, provider: provider)
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         if stream {
             request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         }
         request.httpBody = body
         return request
+    }
+
+    static func modelListRequest(base: String, apiKey: String, provider: Provider) -> URLRequest? {
+        guard let url = endpointURL(base: base, path: "/models") else { return nil }
+        var request = URLRequest(url: url, timeoutInterval: 20)
+        request.httpMethod = "GET"
+        applyHeaders(to: &request, apiKey: apiKey, provider: provider)
+        return request
+    }
+
+    private static func applyHeaders(to request: inout URLRequest, apiKey: String, provider: Provider) {
+        let key = sanitizedAPIKey(apiKey)
+        if !key.isEmpty {
+            request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        }
+        if provider == .openRouter {
+            // OpenRouter's app attribution headers; harmless elsewhere.
+            request.setValue("https://github.com/Ruisu99/better-vorssaint", forHTTPHeaderField: "HTTP-Referer")
+            request.setValue("Better Vorssaint", forHTTPHeaderField: "X-Title")
+        }
     }
 
     private static func contentString(from message: [String: Any]) -> String? {
