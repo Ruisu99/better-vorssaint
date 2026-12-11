@@ -90,7 +90,7 @@ extension FeatureStrings {
 extension QuickAIFeatureStrings {
     static let enUS = QuickAIFeatureStrings(
         pageTitle: "Quick AI",
-        hubDescription: "Chat with OpenAI from the Command Bar, with your own API key, saved chats and optional web search",
+        hubDescription: "Chat with OpenAI, OpenRouter or your own server from the Command Bar, with your own API key, saved chats and optional web search",
         panelCaption: "Open a saved chat, or start a new one.",
         apiKeyLabel: "OpenAI API key",
         apiKeyCaption: "Your key stays on this Mac, owner-only, and is never part of a settings backup. The prompt is sent to OpenAI only when you press Return.",
@@ -150,7 +150,7 @@ extension QuickAIFeatureStrings {
 
     static let de = QuickAIFeatureStrings(
         pageTitle: "Quick AI",
-        hubDescription: "Mit OpenAI aus der Befehlsleiste chatten, mit eigenem API-Schlüssel, gespeicherten Chats und optionaler Websuche",
+        hubDescription: "Mit OpenAI, OpenRouter oder eigenem Server aus der Befehlsleiste chatten, mit eigenem API-Schlüssel, gespeicherten Chats und optionaler Websuche",
         panelCaption: "Einen gespeicherten Chat öffnen oder einen neuen starten.",
         apiKeyLabel: "OpenAI-API-Schlüssel",
         apiKeyCaption: "Dein Schlüssel bleibt auf diesem Mac, nur für dich lesbar, und ist nie Teil eines Einstellungs-Backups. Der Prompt geht erst an OpenAI, wenn du Return drückst.",
@@ -985,5 +985,109 @@ extension QuickAIFeatureStrings {
         collapseMessage: "Згорнути",
         emptyChatHint: "Поставте запитання або вставте фото.",
         errorNoPhoto: "Це фото не вдалося додати."
+    )
+}
+
+/// Provider and model strings for Quick AI. English and German are written
+/// out; the other languages use English until they are translated, which is
+/// what a model id or a provider name reads as anyway.
+struct QuickAIProviderStrings {
+    let providerLabel: String
+    let providerCaptionOpenAI: String
+    let providerCaptionOpenRouter: String
+    let providerCaptionCustom: String
+    let apiKeyLabel: String
+    let apiKeyOptionalLabel: String
+    let apiKeyCaption: String
+    let baseURLLabel: String
+    let baseURLCaption: String
+    let baseURLInvalid: String
+    let modelCaption: String
+    let modelPlaceholder: String
+    let suggestions: String
+    let recent: String
+    let loadModels: String
+    let loadingModels: String
+    let modelsAvailableFormat: String
+    let modelsFailed: String
+    let noModel: String
+    let webSearchUnsupported: String
+    let otherModelHint: String
+    let copy: String
+    let insert: String
+    let keepChat: String
+    let newChat: String
+    let openChats: String
+    let send: String
+    let stop: String
+
+    static func forLanguage(_ language: AppLanguage) -> QuickAIProviderStrings {
+        language == .de ? .de : .enUS
+    }
+
+    func modelsAvailable(_ count: Int) -> String {
+        String(format: modelsAvailableFormat, count)
+    }
+
+    static let enUS = QuickAIProviderStrings(
+        providerLabel: "Provider",
+        providerCaptionOpenAI: "Uses your OpenAI API key with OpenAI models.",
+        providerCaptionOpenRouter: "One OpenRouter key reaches Claude, GPT, Gemini, Grok, DeepSeek and hundreds more. Enter any model id from openrouter.ai/models.",
+        providerCaptionCustom: "Any server that speaks the OpenAI Chat Completions API, such as Ollama, LM Studio, Groq or Mistral.",
+        apiKeyLabel: "API key",
+        apiKeyOptionalLabel: "API key (optional)",
+        apiKeyCaption: "Each provider keeps its own key. Keys stay on this Mac, owner-only, and are never part of a settings backup. Your prompt is sent only when you press Return.",
+        baseURLLabel: "Base URL",
+        baseURLCaption: "For example https://api.groq.com/openai/v1 or http://localhost:11434/v1 for Ollama. HTTPS is required, except on this Mac.",
+        baseURLInvalid: "This URL can't be used. Use https://, or http:// for localhost.",
+        modelCaption: "Type any model id the provider offers, or pick one below.",
+        modelPlaceholder: "Model id",
+        suggestions: "Suggestions",
+        recent: "Recent",
+        loadModels: "Load model list",
+        loadingModels: "Loading models…",
+        modelsAvailableFormat: "%ld models available. Start typing to search.",
+        modelsFailed: "The model list could not be loaded. You can still type a model id.",
+        noModel: "Choose a model in Quick AI settings.",
+        webSearchUnsupported: "Web search is not available for custom servers.",
+        otherModelHint: "Other models in Settings…",
+        copy: "Copy",
+        insert: "Insert",
+        keepChat: "Keep chat",
+        newChat: "New chat",
+        openChats: "Open in window",
+        send: "Send",
+        stop: "Stop"
+    )
+
+    static let de = QuickAIProviderStrings(
+        providerLabel: "Anbieter",
+        providerCaptionOpenAI: "Nutzt deinen OpenAI-API-Schlüssel mit OpenAI-Modellen.",
+        providerCaptionOpenRouter: "Ein OpenRouter-Schlüssel reicht für Claude, GPT, Gemini, Grok, DeepSeek und Hunderte weitere. Trag eine beliebige Modell-ID von openrouter.ai/models ein.",
+        providerCaptionCustom: "Jeder Server mit OpenAI-kompatibler Chat-Completions-API, etwa Ollama, LM Studio, Groq oder Mistral.",
+        apiKeyLabel: "API-Schlüssel",
+        apiKeyOptionalLabel: "API-Schlüssel (optional)",
+        apiKeyCaption: "Jeder Anbieter hat seinen eigenen Schlüssel. Schlüssel bleiben auf diesem Mac, nur für dich lesbar, und landen nie in einem Einstellungs-Backup. Gesendet wird erst, wenn du Return drückst.",
+        baseURLLabel: "Basis-URL",
+        baseURLCaption: "Zum Beispiel https://api.groq.com/openai/v1 oder http://localhost:11434/v1 für Ollama. HTTPS ist Pflicht, außer auf diesem Mac.",
+        baseURLInvalid: "Diese URL geht nicht. Nutze https:// oder http:// für localhost.",
+        modelCaption: "Gib eine beliebige Modell-ID des Anbieters ein oder wähle unten eine aus.",
+        modelPlaceholder: "Modell-ID",
+        suggestions: "Vorschläge",
+        recent: "Zuletzt genutzt",
+        loadModels: "Modellliste laden",
+        loadingModels: "Modelle werden geladen…",
+        modelsAvailableFormat: "%ld Modelle verfügbar. Zum Suchen einfach lostippen.",
+        modelsFailed: "Die Modellliste konnte nicht geladen werden. Du kannst die Modell-ID trotzdem eintippen.",
+        noModel: "Wähle in den Quick-AI-Einstellungen ein Modell.",
+        webSearchUnsupported: "Websuche gibt es für eigene Server nicht.",
+        otherModelHint: "Weitere Modelle in den Einstellungen…",
+        copy: "Kopieren",
+        insert: "Einfügen",
+        keepChat: "Chat behalten",
+        newChat: "Neuer Chat",
+        openChats: "Im Fenster öffnen",
+        send: "Senden",
+        stop: "Stopp"
     )
 }

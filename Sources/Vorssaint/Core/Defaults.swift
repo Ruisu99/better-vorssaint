@@ -365,6 +365,11 @@ enum DefaultsKey {
     static let quickAIReasoningEffort = "quickAIReasoningEffort"
     static let quickAIWebSearch = "quickAIWebSearch"
     static let quickAICommandBarKey = "quickAICommandBarKey"
+    static let quickAIProvider = "quickAIProvider" // openai | openrouter | custom
+    static let quickAICustomBaseURL = "quickAICustomBaseURL"
+    static let quickAIModelOpenRouter = "quickAIModelOpenRouter"
+    static let quickAIModelCustom = "quickAIModelCustom"
+    static let quickAIRecentModels = "quickAIRecentModels" // [String], per provider prefix
     static let panelUtilityCleaner = "panelUtilityCleaner"
     static let panelUtilityHomebrew = "panelUtilityHomebrew"
     static let homebrewGroupDependencies = "homebrewGroupDependencies"
@@ -1706,6 +1711,10 @@ enum Defaults {
         DefaultsKey.quickAIReasoningEffort: QuickAISupport.defaultReasoningEffort,
         DefaultsKey.quickAIWebSearch: false,
         DefaultsKey.quickAICommandBarKey: QuickAISupport.CommandBarKey.tab.rawValue,
+        DefaultsKey.quickAIProvider: QuickAISupport.Provider.openAI.rawValue,
+        DefaultsKey.quickAICustomBaseURL: "",
+        DefaultsKey.quickAIModelOpenRouter: QuickAISupport.Model.defaultOpenRouterModel,
+        DefaultsKey.quickAIModelCustom: "",
         DefaultsKey.panelUtilityCleaner: true,
         DefaultsKey.panelUtilityHomebrew: true,
         DefaultsKey.homebrewGroupDependencies: true,

@@ -17,99 +17,157 @@ struct QuickAIMessageBubble: View {
     var compact: Bool = false
     var isStreaming: Bool = false
     @State private var expanded = false
+    @State private var copied = false
 
-    private var strings: QuickAIFeatureStrings { FeatureStrings.quickAI(L10n.shared.language) }
+    private var strings: QuickAIProviderStrings { .forLanguage(L10n.shared.language) }
+    private var featureStrings: QuickAIFeatureStrings { FeatureStrings.quickAI(L10n.shared.language) }
+    private var shownText: String { message.displayText }
     private var collapsed: Bool {
-        QuickAITranscript.isUser(message) && QuickAISupport.shouldCollapseMessage(message.content)
+        QuickAITranscript.isUser(message) && QuickAISupport.shouldCollapseMessage(shownText)
     }
+    private var bodySize: CGFloat { compact ? 13 : 14 }
 
     var body: some View {
-        let isUser = QuickAITranscript.isUser(message)
-        HStack(alignment: .bottom, spacing: 8) {
-            if isUser { Spacer(minLength: compact ? 40 : 56) }
-            if !isUser {
-                Image(systemName: "sparkle")
-                    .font(.system(size: compact ? 10 : 11, weight: .semibold))
-                    .foregroundStyle(Color.accentColor)
-                    .frame(width: compact ? 16 : 18)
-                    .padding(.bottom, 6)
-            }
-            VStack(alignment: isUser ? .trailing : .leading, spacing: compact ? 6 : 8) {
-                if message.hasPhotos {
-                    HStack(spacing: 6) {
-                        ForEach(message.images) { photo in
-                            QuickAIPhotoThumb(
-                                fileName: photo.fileName,
-                                title: photo.title,
-                                size: compact ? 52 : 72
-                            )
-                        }
-                    }
-                }
-                Group {
-                    if message.content.isEmpty && isStreaming {
-                        QuickAITypingDots()
-                            .padding(.horizontal, compact ? 10 : 12)
-                            .padding(.vertical, compact ? 8 : 10)
-                    } else if !message.content.isEmpty {
-                        HStack(alignment: .bottom, spacing: 4) {
-                            bubbleBody(isUser: isUser)
-                            if isStreaming {
-                                QuickAIStreamingCaret()
-                                    .padding(.bottom, 2)
-                            }
-                        }
-                        .padding(.horizontal, compact ? 12 : 14)
-                        .padding(.vertical, compact ? 10 : 12)
-                    }
-                }
-                .background(
-                    RoundedRectangle(cornerRadius: compact ? 12 : 14, style: .continuous)
-                        .fill(isUser
-                              ? Color.accentColor.opacity(0.16)
-                              : Color.primary.opacity(0.07))
-                )
-                if isUser, collapsed {
-                    Button(expanded ? strings.collapseMessage : strings.showMore) {
-                        expanded.toggle()
-                    }
-                    .font(.system(size: compact ? 10 : 11, weight: .semibold))
-                    .buttonStyle(.plain)
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 4)
-                }
-                if !isUser, !isStreaming, !message.content.isEmpty {
-                    HStack(spacing: 12) {
-                        Button(strings.copyResult) {
-                            QuickAIService.shared.copyText(message.content)
-                        }
-                        Button(strings.insertReply) {
-                            QuickAIService.shared.insertText(message.content)
-                        }
-                    }
-                    .font(.system(size: compact ? 10 : 11, weight: .semibold))
-                    .buttonStyle(.plain)
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 4)
-                }
-            }
-            if !isUser { Spacer(minLength: compact ? 40 : 56) }
+        if QuickAITranscript.isUser(message) {
+            userRow
+        } else {
+            assistantRow
         }
     }
 
-    @ViewBuilder
-    private func bubbleBody(isUser: Bool) -> some View {
-        let text = (collapsed && !expanded)
-            ? String(message.content.prefix(220)) + (message.content.count > 220 ? "…" : "")
-            : message.content
-        if isUser {
-            Text(QuickAISupport.formattedReply(text))
-                .font(.system(size: compact ? 13 : 14))
-                .multilineTextAlignment(.trailing)
-                .textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
-        } else {
-            QuickAIReplyBlocks(text: text, compact: compact)
+    // MARK: - Person
+
+    private var userRow: some View {
+        HStack(alignment: .top, spacing: 0) {
+            Spacer(minLength: compact ? 48 : 72)
+            VStack(alignment: .trailing, spacing: 6) {
+                if message.hasPhotos {
+                    HStack(spacing: 6) {
+                        ForEach(message.images) { photo in
+                            QuickAIPhotoThumb(fileName: photo.fileName,
+                                              title: photo.title,
+                                              size: compact ? 52 : 72)
+                        }
+                    }
+                }
+                if !shownText.isEmpty {
+                    HStack(spacing: 6) {
+                        if message.label != nil {
+                            Image(systemName: "wand.and.stars")
+                                .font(.system(size: bodySize - 2, weight: .semibold))
+                                .foregroundStyle(Color.accentColor)
+                        }
+                        Text(QuickAISupport.formattedReply(visibleUserText))
+                            .font(.system(size: bodySize))
+                            .multilineTextAlignment(.leading)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.horizontal, compact ? 11 : 13)
+                    .padding(.vertical, compact ? 7 : 9)
+                    .background(
+                        RoundedRectangle(cornerRadius: compact ? 14 : 16, style: .continuous)
+                            .fill(Color.accentColor.opacity(0.20))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: compact ? 14 : 16, style: .continuous)
+                            .strokeBorder(Color.accentColor.opacity(0.18), lineWidth: 0.5)
+                    )
+                }
+                if collapsed {
+                    Button(expanded ? featureStrings.collapseMessage : featureStrings.showMore) {
+                        withAnimation(.easeOut(duration: 0.15)) { expanded.toggle() }
+                    }
+                    .font(.system(size: compact ? 10 : 11, weight: .medium))
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    private var visibleUserText: String {
+        guard collapsed, !expanded else { return shownText }
+        return String(shownText.prefix(220)) + (shownText.count > 220 ? "…" : "")
+    }
+
+    // MARK: - Assistant
+
+    private var assistantRow: some View {
+        HStack(alignment: .top, spacing: compact ? 9 : 11) {
+            QuickAIAvatar(size: compact ? 20 : 24)
+            VStack(alignment: .leading, spacing: compact ? 6 : 8) {
+                if message.content.isEmpty && isStreaming {
+                    QuickAITypingDots()
+                        .padding(.top, compact ? 6 : 8)
+                } else if !message.content.isEmpty {
+                    QuickAIReplyBlocks(text: message.content, compact: compact)
+                        .padding(.top, compact ? 1 : 2)
+                }
+                if !isStreaming, !message.content.isEmpty {
+                    HStack(spacing: 2) {
+                        iconButton(copied ? "checkmark" : "doc.on.doc", help: strings.copy) {
+                            QuickAIService.shared.copyText(message.content)
+                            copied = true
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { copied = false }
+                        }
+                        iconButton("text.insert", help: strings.insert) {
+                            QuickAIService.shared.insertText(message.content)
+                        }
+                    }
+                    .padding(.leading, -5)
+                }
+            }
+            Spacer(minLength: compact ? 12 : 24)
+        }
+    }
+
+    private func iconButton(_ symbol: String, help: String,
+                            action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: compact ? 10.5 : 11.5, weight: .medium))
+                .foregroundStyle(.secondary)
+                .frame(width: compact ? 22 : 24, height: compact ? 20 : 22)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(QuickAIHoverButtonStyle())
+        .help(help)
+    }
+}
+
+/// The assistant's mark: the sparkle on a soft tinted disc.
+struct QuickAIAvatar: View {
+    var size: CGFloat = 24
+
+    var body: some View {
+        Image(systemName: "sparkle")
+            .font(.system(size: size * 0.48, weight: .semibold))
+            .foregroundStyle(Color.accentColor)
+            .frame(width: size, height: size)
+            .background(Circle().fill(Color.accentColor.opacity(0.14)))
+    }
+}
+
+/// Plain icon button that shows a quiet pill while hovered or pressed.
+struct QuickAIHoverButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        QuickAIHoverBody(configuration: configuration)
+    }
+
+    private struct QuickAIHoverBody: View {
+        let configuration: ButtonStyleConfiguration
+        @State private var hovering = false
+        @Environment(\.isEnabled) private var isEnabled
+
+        var body: some View {
+            configuration.label
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(Color.primary.opacity(configuration.isPressed ? 0.14 : (hovering ? 0.08 : 0)))
+                )
+                .opacity(isEnabled ? 1 : 0.4)
+                .onHover { hovering = $0 && isEnabled }
         }
     }
 }

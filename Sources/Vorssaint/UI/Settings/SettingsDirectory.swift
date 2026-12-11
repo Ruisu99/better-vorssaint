@@ -598,7 +598,7 @@ enum SettingsDirectory {
                 SettingsDirectoryItem(page: .quickAI,
                                       title: FeatureStrings.quickAI(language).pageTitle,
                                       icon: "sparkle",
-                                      keywords: ["openai", "chatgpt", "ai", "chat", "web search"]),
+                                      keywords: ["openai", "openrouter", "chatgpt", "claude", "gemini", "ollama", "ai", "chat", "model", "web search"]),
                 SettingsDirectoryItem(page: .dictation,
                                       title: FeatureStrings.dictation(language).pageTitle,
                                       icon: "waveform",

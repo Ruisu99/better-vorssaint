@@ -8,7 +8,7 @@ import ApplicationServices
 import UniformTypeIdentifiers
 
 /// Quick AI: a Command Bar mode for fast follow-ups, and a window for chats
-/// the person wants to keep. The OpenAI key never sits in UserDefaults.
+/// the person wants to keep. API keys never sit in UserDefaults.
 final class QuickAIService: ObservableObject {
     static let shared = QuickAIService()
     static let windowSize = NSSize(width: CommandBarChrome.width, height: 640)
@@ -40,14 +40,41 @@ final class QuickAIService: ObservableObject {
             draft.webSearch = webSearch
         }
     }
+    /// Model fetched from the provider's `/models`, for autocomplete.
+    @Published private(set) var availableModels: [String] = []
+    @Published private(set) var isLoadingModels = false
+    @Published private(set) var recentModels: [String] = []
+    @Published private(set) var customBaseURL = ""
+    @Published var provider = QuickAISupport.Provider.openAI {
+        didSet {
+            guard provider != oldValue else { return }
+            UserDefaults.standard.set(provider.rawValue, forKey: DefaultsKey.quickAIProvider)
+            hasAPIKey = Self.isConfigured(provider: provider)
+            availableModels = modelCache[provider] ?? []
+            recentModels = Self.loadRecents(for: provider)
+            draft.provider = provider
+            isSwitchingProvider = true
+            model = QuickAISupport.Model.sanitized(
+                UserDefaults.standard.string(forKey: Self.modelKey(for: provider)), provider: provider)
+            isSwitchingProvider = false
+            lastError = nil
+        }
+    }
+    private var isSwitchingProvider = false
+    private var modelCache: [QuickAISupport.Provider: [String]] = [:]
     @Published var model = QuickAISupport.defaultModel {
         didSet {
             guard model != oldValue else { return }
-            let sanitized = QuickAISupport.Model.sanitized(model)
-            if sanitized != model { model = sanitized; return }
-            UserDefaults.standard.set(sanitized, forKey: DefaultsKey.quickAIModel)
-            draft.model = sanitized
-            if !QuickAISupport.Model.supportsReasoning(sanitized),
+            let sanitized = QuickAISupport.Model.sanitized(model, provider: provider)
+            if sanitized != model, !(provider == .custom && model.isEmpty) {
+                model = sanitized
+                return
+            }
+            if !isSwitchingProvider {
+                UserDefaults.standard.set(model, forKey: Self.modelKey(for: provider))
+            }
+            draft.model = model
+            if !QuickAISupport.Model.supportsReasoning(model, provider: provider),
                reasoningEffort != QuickAISupport.defaultReasoningEffort {
                 reasoningEffort = QuickAISupport.defaultReasoningEffort
             }
@@ -73,16 +100,25 @@ final class QuickAIService: ObservableObject {
     private init() {
         let defaults = UserDefaults.standard
         webSearch = defaults.bool(forKey: DefaultsKey.quickAIWebSearch)
-        model = QuickAISupport.Model.sanitized(defaults.string(forKey: DefaultsKey.quickAIModel))
+        provider = QuickAISupport.Provider.sanitized(defaults.string(forKey: DefaultsKey.quickAIProvider))
+        customBaseURL = defaults.string(forKey: DefaultsKey.quickAICustomBaseURL) ?? ""
+        recentModels = Self.loadRecents(for: provider)
+        let storedModel = defaults.string(forKey: Self.modelKey(for: provider))
+        model = QuickAISupport.Model.sanitized(storedModel, provider: provider)
+        // Settings from before free model ids: a retired built-in model id is
+        // written back as its current counterpart once.
+        if let storedModel, storedModel != model, !model.isEmpty {
+            defaults.set(model, forKey: Self.modelKey(for: provider))
+        }
         reasoningEffort = QuickAISupport.ReasoningEffort.sanitized(
             defaults.string(forKey: DefaultsKey.quickAIReasoningEffort)).rawValue
         savedChats = QuickAIStore.loadChats()
-        hasAPIKey = QuickAISupport.hasAPIKey(QuickAIStore.loadAPIKey())
+        hasAPIKey = Self.isConfigured(provider: provider)
         resetDraft(keepingContext: false)
     }
 
     func syncWithPreferences() {
-        hasAPIKey = QuickAISupport.hasAPIKey(QuickAIStore.loadAPIKey())
+        hasAPIKey = Self.isConfigured(provider: provider)
         if !AppFeature.quickAI.isAvailable {
             cancel()
             hideWindow()
@@ -90,11 +126,93 @@ final class QuickAIService: ObservableObject {
         }
     }
 
-    func apiKey() -> String { QuickAIStore.loadAPIKey() }
+    func apiKey() -> String { QuickAIStore.loadAPIKey(for: provider) }
 
     func setAPIKey(_ raw: String) {
-        _ = QuickAIStore.saveAPIKey(raw)
-        hasAPIKey = QuickAISupport.hasAPIKey(raw)
+        _ = QuickAIStore.saveAPIKey(raw, for: provider)
+        hasAPIKey = Self.isConfigured(provider: provider)
+    }
+
+    func setCustomBaseURL(_ raw: String) {
+        customBaseURL = raw
+        UserDefaults.standard.set(raw.trimmingCharacters(in: .whitespacesAndNewlines),
+                                  forKey: DefaultsKey.quickAICustomBaseURL)
+        modelCache[.custom] = nil
+        if provider == .custom { availableModels = [] }
+        hasAPIKey = Self.isConfigured(provider: provider)
+    }
+
+    func openSettings() {
+        hideWindow()
+        SettingsRouter.shared.page = .quickAI
+        (NSApp.delegate as? AppDelegate)?.openSettingsWindow()
+    }
+
+    var resolvedBaseURL: String? {
+        QuickAISupport.baseURL(provider: provider, custom: customBaseURL)
+    }
+
+    /// True once Quick AI can send: a key for OpenAI and OpenRouter, a valid
+    /// base URL for a custom server (whose key is optional).
+    static func isConfigured(provider: QuickAISupport.Provider) -> Bool {
+        switch provider {
+        case .openAI, .openRouter:
+            return QuickAISupport.hasAPIKey(QuickAIStore.loadAPIKey(for: provider))
+        case .custom:
+            return QuickAISupport.sanitizedBaseURL(
+                UserDefaults.standard.string(forKey: DefaultsKey.quickAICustomBaseURL)) != nil
+        }
+    }
+
+    static func modelKey(for provider: QuickAISupport.Provider) -> String {
+        switch provider {
+        case .openAI: return DefaultsKey.quickAIModel
+        case .openRouter: return DefaultsKey.quickAIModelOpenRouter
+        case .custom: return DefaultsKey.quickAIModelCustom
+        }
+    }
+
+    private static func loadRecents(for provider: QuickAISupport.Provider) -> [String] {
+        let all = UserDefaults.standard.dictionary(forKey: DefaultsKey.quickAIRecentModels) as? [String: [String]]
+        return all?[provider.rawValue] ?? []
+    }
+
+    private func rememberModel(_ id: String) {
+        let next = QuickAISupport.Model.recents(adding: id, to: recentModels)
+        guard next != recentModels else { return }
+        recentModels = next
+        var all = (UserDefaults.standard.dictionary(forKey: DefaultsKey.quickAIRecentModels)
+            as? [String: [String]]) ?? [:]
+        all[provider.rawValue] = next
+        UserDefaults.standard.set(all, forKey: DefaultsKey.quickAIRecentModels)
+    }
+
+    /// Suggestions for the model menu: recent ids, then the built-in list.
+    var modelMenuChoices: [String] {
+        var seen = Set<String>()
+        return ([model] + recentModels + QuickAISupport.Model.suggestions(for: provider))
+            .filter { !$0.isEmpty && seen.insert($0).inserted }
+    }
+
+    func loadAvailableModels(force: Bool = false) {
+        let target = provider
+        if !force, let cached = modelCache[target], !cached.isEmpty {
+            availableModels = cached
+            return
+        }
+        guard !isLoadingModels else { return }
+        let base = resolvedBaseURL
+        let key = apiKey()
+        isLoadingModels = true
+        Task { [weak self] in
+            let models = await QuickAIClient.listModels(provider: target, baseURL: base, apiKey: key)
+            await MainActor.run {
+                guard let self else { return }
+                self.isLoadingModels = false
+                if let models { self.modelCache[target] = models }
+                if self.provider == target { self.availableModels = models ?? [] }
+            }
+        }
     }
 
     func commandBarKey() -> QuickAISupport.CommandBarKey {
@@ -112,7 +230,8 @@ final class QuickAIService: ObservableObject {
         clearPendingImages()
         QuickAIStore.sweepImages(keeping: savedChats)
         let context = keepingContext ? draft.contextNote : ""
-        draft = QuickAISupport.Chat(model: model, webSearch: webSearch, contextNote: context)
+        draft = QuickAISupport.Chat(model: model, provider: provider, webSearch: webSearch,
+                                    contextNote: context)
         selectedChatID = nil
         lastError = nil
     }
@@ -273,7 +392,7 @@ final class QuickAIService: ObservableObject {
         resetDraft(keepingContext: false)
         attachContext(QuickAISupport.resolvedContext(selection: selection))
         if !hasAPIKey {
-            lastError = FeatureStrings.quickAI(L10n.shared.language).noKey
+            lastError = branded(FeatureStrings.quickAI(L10n.shared.language).noKey)
         }
     }
 
@@ -316,19 +435,51 @@ final class QuickAIService: ObservableObject {
         let selection = draft.contextNote.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !selection.isEmpty else { return }
         if action.usesWebSearch { applySessionWebSearch(true) }
-        send(action.userPrompt(for: selection, includeSelection: false), fromCommandBar: true)
+        send(action.userPrompt(for: selection, includeSelection: false), fromCommandBar: true,
+             label: Self.label(for: action))
+    }
+
+    static func label(for action: QuickAISupport.SelectionAction) -> String {
+        let strings = FeatureStrings.quickAI(L10n.shared.language)
+        switch action {
+        case .improve: return strings.selectionImprove
+        case .research: return strings.selectionResearch
+        case .summarize: return strings.selectionSummarize
+        case .translate: return strings.selectionTranslate
+        }
+    }
+
+    /// Error and hint strings name OpenAI; with another provider they name
+    /// that one instead.
+    func branded(_ text: String) -> String {
+        provider == .openAI ? text : text.replacingOccurrences(of: "OpenAI", with: providerDisplayName)
+    }
+
+    var providerDisplayName: String {
+        if provider == .custom, let base = resolvedBaseURL,
+           let host = URLComponents(string: base)?.host {
+            return host
+        }
+        return provider.displayName
     }
 
     // MARK: - Send
 
-    func send(_ text: String, fromCommandBar: Bool) {
+    func send(_ text: String, fromCommandBar: Bool, label: String? = nil) {
         guard AppFeature.quickAI.isAvailable else { return }
         guard !isSending else { return }
         let key = apiKey()
-        guard QuickAISupport.hasAPIKey(key) else {
-            lastError = FeatureStrings.quickAI(L10n.shared.language).noKey
+        guard Self.isConfigured(provider: provider), let baseURL = resolvedBaseURL else {
+            lastError = branded(FeatureStrings.quickAI(L10n.shared.language).noKey)
             return
         }
+        guard !model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            lastError = QuickAIProviderStrings.forLanguage(L10n.shared.language).noModel
+            return
+        }
+        // A loaded chat continues with the provider and model chosen now.
+        draft.provider = provider
+        draft.model = model
         let photos = pendingAttachments()
         guard QuickAISupport.canSend(text: text, imageCount: photos.count) else {
             lastError = FeatureStrings.quickAI(L10n.shared.language).errorEmpty
@@ -339,7 +490,8 @@ final class QuickAIService: ObservableObject {
         }
         applySessionReasoning(QuickAISupport.reasoningEffortForSend(text, current: reasoningEffort))
         let effort = reasoningEffort
-        guard let next = QuickAISupport.appending(userText: text, images: photos, to: draft) else {
+        guard let next = QuickAISupport.appending(userText: text, images: photos, label: label,
+                                                  to: draft) else {
             lastError = FeatureStrings.quickAI(L10n.shared.language).errorEmpty
             return
         }
@@ -356,6 +508,7 @@ final class QuickAIService: ObservableObject {
         sendTask = Task { [weak self] in
             let result = await QuickAIClient.send(chat: chat,
                                                   apiKey: key,
+                                                  baseURL: baseURL,
                                                   languageCode: language,
                                                   reasoningEffort: effort) { assembled in
                 await MainActor.run {
@@ -370,6 +523,7 @@ final class QuickAIService: ObservableObject {
                 switch result {
                 case .success(let reply):
                     self.draft = QuickAISupport.replacingLastAssistant(reply, in: self.draft)
+                    self.rememberModel(chat.model)
                     if !fromCommandBar {
                         self.persistDraft()
                     }
@@ -405,7 +559,9 @@ final class QuickAIService: ObservableObject {
         draft = chat
         selectedChatID = id
         webSearch = chat.webSearch
-        model = chat.model
+        if chat.provider == provider, !chat.model.isEmpty {
+            model = chat.model
+        }
         lastError = nil
     }
 
@@ -585,7 +741,7 @@ final class QuickAIService: ObservableObject {
         switch error {
         case .noKey: return strings.errorNoKey
         case .noText: return strings.errorEmpty
-        case .network: return strings.errorNetwork
+        case .network: return branded(strings.errorNetwork)
         case .empty: return strings.errorEmpty
         case .parse: return strings.errorParse
         case .server(let text): return text

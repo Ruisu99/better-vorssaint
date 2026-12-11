@@ -12,68 +12,62 @@ struct QuickAICommandBarPane: View {
 
     private var strings: QuickAIFeatureStrings { FeatureStrings.quickAI(l10n.language) }
 
+    private var providerStrings: QuickAIProviderStrings { .forLanguage(l10n.language) }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
-                Image(systemName: "sparkle")
-                    .foregroundStyle(Color.accentColor)
+                QuickAIAvatar(size: 20)
                 Text(strings.pageTitle)
                     .font(.system(size: 12, weight: .semibold))
-                Spacer()
                 if !service.draft.contextNote.isEmpty {
-                    Text(strings.attachedContext)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    QuickAIContextChip(text: service.draft.contextNote, compact: true)
+                        .frame(maxWidth: 220, alignment: .leading)
                 }
-                Toggle(service.webSearch ? strings.webSearchOn : strings.webSearchOff,
-                       isOn: $service.webSearch)
-                    .toggleStyle(.checkbox)
-                    .font(.caption)
-                chip(strings.thinkHarder, symbol: "lightbulb",
-                     selected: service.isThinkHarderOn) {
-                    service.enableThinkHarder()
+                Spacer(minLength: 6)
+                QuickAIModelMenu(compact: true)
+                QuickAIWebSearchToggle(compact: true)
+                if !QuickAISupport.ReasoningEffort.options(for: service.model,
+                                                           provider: service.provider).isEmpty {
+                    Button {
+                        service.enableThinkHarder()
+                    } label: {
+                        Image(systemName: service.isThinkHarderOn ? "lightbulb.fill" : "lightbulb")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(service.isThinkHarderOn ? Color.accentColor : Color.secondary)
+                            .frame(width: 24, height: 22)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(service.isThinkHarderOn ? Color.accentColor.opacity(0.16) : Color.clear)
+                            )
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(QuickAIHoverButtonStyle())
+                    .help(strings.thinkHarder)
                 }
             }
             .padding(.horizontal, 16)
-            .padding(.top, 8)
+            .padding(.top, 10)
 
             if !service.pendingImages.isEmpty {
                 QuickAIPendingPhotos(compact: true)
                     .padding(.horizontal, 16)
             }
 
-            if service.draft.messages.isEmpty, service.lastError == nil, !service.isSending {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text(strings.followUpHint)
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
-                    Text(strings.emptyChatHint)
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
-                    if !service.draft.contextNote.isEmpty {
-                        HStack(spacing: 8) {
-                            chip(strings.selectionImprove, symbol: "wand.and.stars") {
-                                service.runSelectionAction(.improve)
-                            }
-                            chip(strings.selectionSummarize, symbol: "doc.text") {
-                                service.runSelectionAction(.summarize)
-                            }
-                            chip(strings.selectionTranslate, symbol: "character.book.closed") {
-                                service.runSelectionAction(.translate)
-                            }
-                        }
+            if service.draft.messages.isEmpty, !service.isSending {
+                VStack(alignment: .leading, spacing: 10) {
+                    if let error = service.lastError {
+                        QuickAIErrorRow(text: error, compact: true)
+                    } else {
+                        Text(strings.emptyChatHint)
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
                     }
-                    HStack(spacing: 8) {
-                        chip(strings.researchThisQuestion, symbol: "globe") {
-                            service.enableResearchMode()
-                        }
-                    }
-                    Text(strings.insertWithCommandReturn)
-                        .font(.caption)
-                        .foregroundStyle(.tertiary)
+                    QuickAIActionChips(showSelectionActions: !service.draft.contextNote.isEmpty,
+                                       compact: true,
+                                       centered: false)
                 }
                 .padding(.horizontal, 16)
-                .padding(.bottom, 8)
             } else {
                 ScrollViewReader { proxy in
                     ScrollView {
@@ -87,16 +81,14 @@ struct QuickAICommandBarPane: View {
                                 .id(message.id)
                             }
                             if let error = service.lastError {
-                                Text(error)
-                                    .font(.caption)
-                                    .foregroundStyle(.orange)
+                                QuickAIErrorRow(text: error, compact: true)
                             }
                             Color.clear.frame(height: 1).id("quick-ai-bar-end")
                         }
                         .padding(.horizontal, 16)
-                        .padding(.bottom, 8)
+                        .padding(.vertical, 2)
                     }
-                    .frame(maxHeight: 300)
+                    .frame(maxHeight: 320)
                     .onChange(of: service.draft.messages.count) { _, _ in
                         proxy.scrollTo("quick-ai-bar-end", anchor: .bottom)
                         CommandBarService.shared.refreshPanelLayout()
@@ -111,29 +103,31 @@ struct QuickAICommandBarPane: View {
                 }
             }
 
-            HStack(spacing: 10) {
+            HStack(spacing: 4) {
                 QuickAIAttachMenu(compact: true)
-                Button(strings.keepChat) { service.persistDraft() }
-                    .disabled(service.draft.messages.isEmpty)
-                Button(strings.openChats) { service.keepAndOpenWindow() }
-                Button(strings.copyResult) { service.copyLastAssistantReply() }
-                    .disabled(service.lastAssistantReply() == nil)
-                Button(strings.insertReply) {
-                    service.insertLastAssistantReplyAtCaret()
+                    .padding(.trailing, 4)
+                if !service.draft.messages.isEmpty {
+                    footerButton(providerStrings.keepChat, symbol: "bookmark") {
+                        service.persistDraft()
+                    }
                 }
-                .disabled(service.isSending || service.lastAssistantReply() == nil)
-                Spacer()
-                Button(strings.newChat) {
-                    service.resetDraft(keepingContext: true)
+                footerButton(providerStrings.openChats, symbol: "macwindow") {
+                    service.keepAndOpenWindow()
+                }
+                Spacer(minLength: 8)
+                if !service.draft.messages.isEmpty {
+                    footerButton(providerStrings.newChat, symbol: "square.and.pencil") {
+                        service.resetDraft(keepingContext: true)
+                    }
                 }
             }
-            .font(.system(size: 11, weight: .semibold))
-            .buttonStyle(.plain)
-            .foregroundStyle(.secondary)
-            .padding(.horizontal, 16)
+            .padding(.horizontal, 12)
             .padding(.bottom, 8)
         }
         .onChange(of: service.pendingImages.count) { _, _ in
+            CommandBarService.shared.refreshPanelLayout()
+        }
+        .onChange(of: service.draft.messages.isEmpty) { _, _ in
             CommandBarService.shared.refreshPanelLayout()
         }
         .onDrop(of: QuickAIImageCodec.dropTypes, isTargeted: .constant(false)) { providers in
@@ -141,22 +135,17 @@ struct QuickAICommandBarPane: View {
         }
     }
 
-    private func chip(_ title: String, symbol: String, selected: Bool = false,
-                      action: @escaping () -> Void) -> some View {
+    private func footerButton(_ title: String, symbol: String,
+                              action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Label(title, systemImage: symbol)
-                .font(.system(size: 11, weight: .semibold))
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .foregroundStyle(selected ? Color.accentColor : Color.primary)
-                .background(
-                    Capsule(style: .continuous)
-                        .fill(selected
-                              ? Color.accentColor.opacity(0.16)
-                              : Color.primary.opacity(0.08))
-                )
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 4)
+                .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(QuickAIHoverButtonStyle())
     }
 
     private func isStreaming(_ message: QuickAISupport.Message) -> Bool {
