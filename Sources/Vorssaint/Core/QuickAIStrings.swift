@@ -1039,7 +1039,7 @@ struct QuickAIProviderStrings {
         apiKeyCaption: "Each provider keeps its own key. Keys stay on this Mac, owner-only, and are never part of a settings backup. Your prompt is sent only when you press Return.",
         baseURLLabel: "Base URL",
         baseURLCaption: "For example https://api.groq.com/openai/v1 or http://localhost:11434/v1 for Ollama. HTTPS is required, except on this Mac.",
-        baseURLInvalid: "This URL can't be used. Use https://, or http:// for localhost.",
+        baseURLInvalid: "This URL can’t be used. Use https://, or http:// for localhost.",
         modelCaption: "Type any model id the provider offers, or pick one below.",
         modelPlaceholder: "Model id",
         suggestions: "Suggestions",
